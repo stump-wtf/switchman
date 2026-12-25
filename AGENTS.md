@@ -26,9 +26,16 @@ and live in the binary.
 - `make build`: build the workspace, locked.
 - `make lint`: `cargo fmt --check` and `clippy` with warnings denied.
 - `make test`: `cargo test`, locked.
+- `make check`: lint and test together. Run it before committing; a clippy warning
+  fails the build.
+- `make verify`: the Verus proofs of `switchman-core`. It needs the pinned Verus
+  release, which the `Makefile` names. Run it after any change to the core.
 
-CI runs `make lint` and `make test` in the `rust:1.96` image, plus gitleaks.
-Run both before committing; a clippy warning fails the build.
+CI runs `make lint` and `make test` in the `rust:1.96` image, plus gitleaks and an
+advisory `make verify`.
+
+A proof is only as strong as its postcondition. When you change a lemma, break the
+transition it protects and confirm that `make verify` fails.
 
 ## Decisions and specs
 

@@ -88,7 +88,8 @@ the core is held to the discipline by the crate boundary and plain tests.
   its `Cargo.toml` is checked in review.
 * The failover state machine (ADR-0002) carries Verus specifications of its
   invariant.
-* A CI job on the pinned Verus release verifies the core (SPEC-0001).
+* A CI job on the pinned Verus release verifies the core. It is advisory until
+  branch protection requires it.
 
 ## Pros and Cons of the Options
 
