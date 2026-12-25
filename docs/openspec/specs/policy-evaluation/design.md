@@ -2,7 +2,7 @@
 
 ## Context
 
-[ADR-0004](../../adrs/ADR-0004-cel-policy-over-labels-never-content.md) chooses CEL,
+[ADR-0004](../../../adrs/ADR-0004-cel-policy-over-labels-never-content.md) chooses CEL,
 via `cel-interpreter` 0.10, evaluated over a content-free request view and classifier
 labels. [SPEC-0002](spec.md) specifies the outcomes, the fail-closed rule, the deadline,
 the rewrite operations and the startup checks. The evaluation function sits in the pure

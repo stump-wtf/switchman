@@ -2,9 +2,9 @@
 
 ## Context
 
-[ADR-0005](../../adrs/ADR-0005-pluggable-routing-returns-ordered-candidates.md) makes
+[ADR-0005](../../../adrs/ADR-0005-pluggable-routing-returns-ordered-candidates.md) makes
 a router a pure function returning ordered candidates;
-[ADR-0002](../../adrs/ADR-0002-fail-over-only-before-first-content-byte.md) confines
+[ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-first-content-byte.md) confines
 failover to the time before the first content byte. [SPEC-0001](spec.md) specifies both
 for the `/v1/chat/completions` proxy. Everything that decides lives in the pure,
 synchronous decision core (ADR-0001); the async shell moves bytes and clocks.

@@ -8,7 +8,7 @@ implements: [ADR-0006]
 
 ## Graph Edges
 
-- **Implements:** [ADR-0006](../../adrs/ADR-0006-pluggable-classifiers-produce-labels.md): pluggable classifiers turn content into labels
+- **Implements:** [ADR-0006](../../../adrs/ADR-0006-pluggable-classifiers-produce-labels.md): pluggable classifiers turn content into labels
 
 ## Overview
 

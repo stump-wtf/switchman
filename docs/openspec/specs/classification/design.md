@@ -2,7 +2,7 @@
 
 ## Context
 
-[ADR-0006](../../adrs/ADR-0006-pluggable-classifiers-produce-labels.md) makes
+[ADR-0006](../../../adrs/ADR-0006-pluggable-classifiers-produce-labels.md) makes
 classifiers pluggable and the only layer that touches content. [SPEC-0003](spec.md)
 specifies the trait, the merge rule, soft failure, the deadline and the keyword rule
 classifier. Classification is async and lives in the shell; the decision core is pure

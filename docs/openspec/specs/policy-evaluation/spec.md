@@ -9,7 +9,7 @@ requires: [SPEC-0003]
 
 ## Graph Edges
 
-- **Implements:** [ADR-0004](../../adrs/ADR-0004-cel-policy-over-labels-never-content.md): CEL policy over labels and request metadata, never content
+- **Implements:** [ADR-0004](../../../adrs/ADR-0004-cel-policy-over-labels-never-content.md): CEL policy over labels and request metadata, never content
 - **Requires:** [SPEC-0003](../classification/spec.md): classification produces the labels policy reads
 
 ## Overview

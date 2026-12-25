@@ -9,8 +9,8 @@ requires: [SPEC-0002, SPEC-0003]
 
 ## Graph Edges
 
-- **Implements:** [ADR-0002](../../adrs/ADR-0002-fail-over-only-before-first-content-byte.md): fail over only before the first content byte
-- **Implements:** [ADR-0005](../../adrs/ADR-0005-pluggable-routing-returns-ordered-candidates.md): pluggable routing returns an ordered candidate list
+- **Implements:** [ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-first-content-byte.md): fail over only before the first content byte
+- **Implements:** [ADR-0005](../../../adrs/ADR-0005-pluggable-routing-returns-ordered-candidates.md): pluggable routing returns an ordered candidate list
 - **Requires:** [SPEC-0002](../policy-evaluation/spec.md): policy evaluation may filter, reorder or pin the candidate list
 - **Requires:** [SPEC-0003](../classification/spec.md): classification produces the labels that routers and policy read
 
