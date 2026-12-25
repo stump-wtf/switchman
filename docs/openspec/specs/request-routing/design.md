@@ -46,6 +46,31 @@ attribute and rewritable by policy.
   policy and from the trace.
 - An iterator pulled by the state machine: rejected, policy must see the whole list.
 
+### Least-in-flight reserves in the same step as the snapshot
+
+**Choice**: the shell keeps one in-flight count per backend. With the least-in-flight
+router it takes a short lock, copies the counts, calls the router, adds one to the first
+candidate and releases the lock. Policy runs afterwards. A guard value holds the
+reservation and gives it back when dropped, so cancellation releases it too.
+
+**Rationale**: the router is pure, so it cannot reserve. If the count only rises when the
+attempt starts, every request routed in between reads the old value. Measured with 32
+simultaneous requests over four equal backends and 2 ms between routing and the attempt:
+counting at the start of the attempt sent all 32 to one backend, reserving with the
+snapshot sent eight to each.
+
+The router exists because the others do not spread load. With 16 overlapping requests
+over four equal model servers, static priority and least-latency sent all 16 to the first
+one (median time to first token 8.5 s and 9.1 s); least-in-flight sent four to each
+(0.46 s).
+
+**Alternatives considered**:
+- Counting when the attempt starts: rejected, see the measurement above.
+- Holding the lock through policy evaluation: rejected, one slow policy would stall every
+  request.
+- Asking the backend for its queue length: rejected for now; it needs a poller per server
+  type, and the answer is stale by the time it is used.
+
 ### State machine is an enum and a pure step function
 
 **Choice**: states `Routing`, `Attempting(n)`, `Committed(backend)`, `Done`. The core
@@ -85,7 +110,8 @@ snapshot. The step function consults it only while attempting. Recordings that f
 the breaker and EWMA are returned as effects.
 
 **Rationale**: the shell owns shared state and the clock; the core owns the rules. No
-lock is held while deciding.
+lock is held while deciding, except the short one that least-in-flight needs to route and
+reserve in one step.
 
 ### Terminal error is a sentinel variant
 
@@ -145,6 +171,8 @@ body byte, and an error status before that is an attempt failure.
 - **Commit followed by upstream failure**: the client gets a truncated stream. Accepted per ADR-0002; the failure is traced and passed through.
 - **Silence before commit**: the client sees no bytes while a model loads or a long prompt is prefilled, so its idle timeout must allow for that. Accepted per ADR-0002.
 - **Stale EWMA snapshot**: a router may prefer a backend that just slowed down. Mitigation: the snapshot is refreshed per request and the attempt timeout bounds the cost.
+- **In-flight counts see only this proxy**: requests that reach a backend by another path are not counted, so a backend shared with other clients looks idler than it is. Accepted.
+- **A backend that fails fast looks idle**: its count stays near zero, so least-in-flight tries it first every time. In a test with one such backend and no circuit breaker, every request needed a failover. Mitigation: the router omits backends whose breaker is open.
 - **Loopback-only without a token**: LAN users must set a token. Accepted.
 
 ## Migration Plan
@@ -153,7 +181,7 @@ Greenfield; nothing to migrate.
 
 ## Open Questions
 
-- Should a router spread concurrent load? None of the four built-ins does: each is a pure function of a snapshot without an in-flight count, so requests that arrive together all get the same first candidate. Measured with 16 concurrent requests over four identical backends, static priority and least-latency each sent all 16 to the first backend (median time to first token 8.5 s and 9.1 s); ordering by requests in flight sent four to each (0.46 s). It needs an in-flight count in the health snapshot and a fifth router.
+- Can least-in-flight and capability match be combined? Exactly one router runs per request, so least-in-flight may put a backend first that does not serve the requested tools, while [ADR-0008](../../../adrs/ADR-0008-speak-the-internals-of-chat-mcp-and-a2a.md) says such a backend is never a candidate. Filtering by capability before any router runs would settle both.
 - Where should least-latency place a backend without observations? At the median, as specified, it ties with the first backend observed and is never tried: three consecutive bursts all went to one backend of four. Placing unobserved backends first would fix that.
 - Is the retry budget per request or per candidate? This specification has one budget and a `budget_exhausted` reason; the core machine counts retries per candidate and ends in `Exhausted`. The core also has no event yet for a skipped candidate or a client disconnect.
 - Defaults for the attempt timeout, attempts per request and in-flight cap: the configuration specification ([SPEC-0006](../configuration/spec.md)) owns the keys; this specification fixes only that they exist.

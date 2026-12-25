@@ -42,6 +42,8 @@ chosen. A backend SHALL appear at most once. The list MAY be empty.
 A router SHALL be a pure, synchronous function of the request view, the labels and a
 health snapshot passed by value. It MUST NOT perform I/O, read a clock, hold mutable
 state or decide to fail over, retry or commit. Equal inputs SHALL produce an equal list.
+For each backend the snapshot SHALL hold its availability, its latency average and its
+in-flight count.
 
 #### Scenario: Deterministic output
 
@@ -50,10 +52,11 @@ state or decide to fail over, retry or commit. Equal inputs SHALL produce an equ
 
 ### Requirement: Built-in Routers
 
-The binary SHALL ship four built-in routers, exactly one of which is used per request:
+The binary SHALL ship five built-in routers, exactly one of which is used per request:
 
 - **static priority**: candidates in configured order, omitting backends the snapshot reports unavailable.
 - **least-latency (EWMA)**: candidates in ascending order of the exponentially weighted moving average of latency held in the snapshot; a backend without observations MUST be placed at the median.
+- **least-in-flight**: candidates in ascending order of the in-flight count in the snapshot, omitting backends the snapshot reports unavailable; ties resolved in static priority order.
 - **capability match**: only backends that serve the requested tools and context length; ties resolved in static priority order.
 - **cost-aware**: candidates in ascending order of the cost weight configured for each backend; ties resolved in static priority order. The weight is whatever the operator assigns it to mean, such as VRAM occupied or tokens per second.
 
@@ -64,6 +67,16 @@ When no router is named, static priority SHALL be used.
 - **WHEN** `a` has an EWMA of 900 ms and `b` an EWMA of 120 ms
 - **THEN** the least-latency router returns `[b, a]` with reasons citing the latencies
 
+#### Scenario: Least-in-flight prefers the idle backend
+
+- **WHEN** `a` has two requests in flight, `b` has none and `c` has none
+- **THEN** the least-in-flight router returns `[b, c, a]` with reasons citing the counts
+
+#### Scenario: Least-in-flight ignores an unavailable backend
+
+- **WHEN** `a` has no requests in flight because its circuit breaker is open, and `b` has three
+- **THEN** the least-in-flight router returns `[b]`
+
 #### Scenario: Capability match drops a backend
 
 - **WHEN** the request names a tool that `a` does not serve and `b` does
@@ -73,6 +86,33 @@ When no router is named, static priority SHALL be used.
 
 - **WHEN** `a` has cost weight 3 and `b` cost weight 1
 - **THEN** the cost-aware router returns `[b, a]` with reasons citing the weights
+
+### Requirement: In-Flight Accounting
+
+A backend's in-flight count SHALL be the number of requests that hold a reservation on
+it. When least-in-flight is the configured router, taking the snapshot, calling the
+router and reserving the first candidate SHALL be one atomic step with respect to other
+requests. Policy evaluation and I/O MUST NOT run inside that step.
+
+A request SHALL hold at most one reservation. The reservation SHALL move when policy puts
+another backend first and when the state machine moves to another candidate. It SHALL be
+released when the request ends for any reason: completion, error, denial or client
+disconnect.
+
+#### Scenario: Simultaneous arrivals
+
+- **WHEN** eight requests arrive at the same instant for four idle, equal backends and policy leaves the candidate order alone
+- **THEN** each backend receives two of them, however long policy evaluation takes
+
+#### Scenario: Client disconnects
+
+- **WHEN** a client disconnects while its request is in `Committed(a)`
+- **THEN** the in-flight count of `a` drops by one
+
+#### Scenario: Policy pins another backend
+
+- **WHEN** the router returns `[a, b]` and policy pins `b`
+- **THEN** the reservation moves from `a` to `b` before the attempt starts
 
 ### Requirement: Routing States
 
@@ -218,7 +258,7 @@ Errors MUST be wrapped with context at each layer boundary ("attempt on `a`: ups
 
 ### Requirement: Concurrency Safety
 
-Cancellation MUST propagate to every task started for a request, and no task MAY outlive its request. Shared mutable state (EWMA statistics, breakers, budgets) MUST sit behind a synchronization primitive or be owned by one task, and every rule for changing it MUST be a pure function in the core. Tests MUST drive the pure state machine directly; the project runs no race detector, so shell concurrency tests MUST cover cancellation explicitly.
+Cancellation MUST propagate to every task started for a request, and no task MAY outlive its request. Shared mutable state (EWMA statistics, in-flight counts, breakers, budgets) MUST sit behind a synchronization primitive or be owned by one task, and every rule for changing it MUST be a pure function in the core. Tests MUST drive the pure state machine directly; the project runs no race detector, so shell concurrency tests MUST cover cancellation explicitly.
 
 #### Scenario: Client disconnect before commit
 
