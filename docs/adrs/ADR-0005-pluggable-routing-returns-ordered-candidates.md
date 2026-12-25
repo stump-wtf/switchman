@@ -146,8 +146,8 @@ flowchart LR
     S[health/latency snapshot<br/>passed by value] --> R
     R -->|ordered candidates<br/>backend + reason| SM[failover state machine]
     SM -->|Routing| SM
-    SM -->|Attempting(n): try next candidate<br/>or give up| SM
-    SM -->|Committed(backend): first content byte| OUT[stream to client]
+    SM -->|"Attempting(n): try next candidate<br/>or give up"| SM
+    SM -->|"Committed(backend): first content byte"| OUT[stream to client]
 ```
 
 ## More Information
