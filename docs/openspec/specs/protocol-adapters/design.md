@@ -41,7 +41,7 @@ switchman proxies OpenAI-compatible traffic to local model servers (vLLM, Ollama
 ### Capability constraints, not labels, for tools and skills
 
 **Choice**: An MCP backend's tool listing and an A2A agent card's declared skills are exposed as capability constraints: structured data routing matches against, alongside health and latency snapshots.
-**Rationale**: A request that defines tools a backend cannot serve should be constrained away from that backend, which is a routing decision, not a classification label. Constraints give the capability-match router ([SPEC-0001](../request-routing/spec.md)) something to filter on.
+**Rationale**: A request that defines tools a backend cannot serve should be constrained away from that backend, which is a routing decision, not a classification label. Constraints feed the eligibility step of [SPEC-0001](../request-routing/spec.md), which runs before every router.
 **Alternatives considered**:
 - Labels only: rejected, labels are advisory and would let routing pick a backend that structurally cannot serve the request.
 - Fetching listings per request: rejected, latency on the request path; listings are fetched with a bounded timeout and cached per backend.
@@ -53,10 +53,14 @@ switchman proxies OpenAI-compatible traffic to local model servers (vLLM, Ollama
 **Alternatives considered**:
 - Running a real tokenizer in the shell: rejected for now, adds model-specific tokenizer dependencies; revisit if estimates prove too coarse.
 
-### additive forwarding with byte preservation where possible
+### Unknown fields keep their exact text
 
-**Choice**: Unrecognised request fields are forwarded upstream unchanged. Where switchman must re-serialise (for example after stripping its own headers), the body is preserved field-for-field.
-**Rationale**: Homelab users run vendor builds with vendor knobs; dropping unknown fields would silently change backend behaviour.
+**Choice**: An unchanged body is forwarded as the received bytes. To change a field, the adapter reads the body's top level as a map from field name to raw JSON text (`serde_json`'s `RawValue`), replaces that one entry and writes the map back. Field order and whitespace at the top level may change; no value does.
+**Rationale**: Homelab users run vendor builds with vendor knobs; dropping or altering an unknown field would silently change backend behaviour. Parsing unknown fields into ordinary JSON values is not enough: in a test with `serde_json`, the integer `12345678901234567890123` came back as `1.2345678901234568e+22` and `1e-2` as `0.01`. As raw text both came back unchanged.
+**Alternatives considered**:
+- Always forwarding the received bytes: rejected, a backend may need another `model` name.
+- `#[serde(flatten)]` with a map of raw values: does not work, `serde` refuses to read raw values through `flatten`. The typed structs therefore read the known fields from the map instead.
+- Editing the received bytes in place: rejected for now. It would also keep field order, but needs a parser that reports positions.
 
 ## Architecture
 

@@ -87,7 +87,7 @@ When a backend reports token usage (a `usage` chunk in a streaming response, or 
 
 ### Requirement: MCP Tool Listing as Capability Constraint
 
-The MCP adapter MUST list a backend's tools using `rmcp` in the client role (`rmcp` implements MCP revision `2026-07-28` and is compatible with `2025-11-25`), and MUST expose the resulting tool names as a capability constraint that routing consumes: a request whose tool definitions name tools a backend does not expose is constrained away from that backend. The tool listing MUST be fetched with a bounded timeout and cached per backend; a failed listing MUST NOT take the backend out of rotation by itself, but MUST be recorded so routing can account for it.
+The MCP adapter MUST list a backend's tools using `rmcp` in the client role (`rmcp` implements MCP revision `2026-07-28` and is compatible with `2025-11-25`), and MUST expose the resulting tool names as a capability constraint that routing consumes: a backend known to lack a tool the request defines is not eligible, whichever router is configured ([SPEC-0001](../request-routing/spec.md)). A backend with no MCP server configured has no listing; its tool constraint is unknown, never empty, and it stays eligible. The tool listing MUST be fetched with a bounded timeout and cached per backend; a failed listing MUST NOT take the backend out of rotation by itself, but MUST be recorded so routing can account for it.
 
 #### Scenario: Backend lists tools
 
@@ -97,11 +97,16 @@ The MCP adapter MUST list a backend's tools using `rmcp` in the client role (`rm
 #### Scenario: Listing fails
 
 - **WHEN** the tool listing for a backend fails within its timeout
-- **THEN** the failure is recorded, the backend remains a candidate, and routing sees that its tool constraint is unknown rather than empty
+- **THEN** the failure is recorded, the backend stays eligible, and routing sees that its tool constraint is unknown rather than empty
+
+#### Scenario: Backend without an MCP server
+
+- **WHEN** a request defines a tool and a backend is a plain model server with no MCP server configured
+- **THEN** its tool constraint is unknown and the backend stays eligible
 
 ### Requirement: A2A Agent Card Skills as Capability Constraint
 
-The A2A adapter MUST read an agent's card using the `a2a-lf` core types (0.4.x; the client crate `a2a-client-lf` is on 0.3.x and depends on the same `a2a-lf` 0.4.x types) and MUST expose the card's declared skills as a capability constraint in the same shape as MCP tool listings, so the capability-match router can treat both uniformly.
+The A2A adapter MUST read an agent's card using the `a2a-lf` core types (0.4.x; the client crate `a2a-client-lf` is on 0.3.x and depends on the same `a2a-lf` 0.4.x types) and MUST expose the card's declared skills as a capability constraint in the same shape as MCP tool listings, so routing can treat both uniformly.
 
 #### Scenario: Agent card parsed
 
@@ -110,7 +115,7 @@ The A2A adapter MUST read an agent's card using the `a2a-lf` core types (0.4.x; 
 
 ### Requirement: Request Body Size Limit
 
-Every endpoint that accepts a request body MUST enforce a configured size limit. A body larger than the limit MUST be rejected with HTTP 413 before the body is parsed, and the rejection MUST NOT consume an upstream attempt. The default limit MUST be configurable; see the Security Requirements section below.
+Every endpoint that accepts a request body MUST enforce a configured size limit. A body larger than the limit MUST be rejected with HTTP 413 before the body is parsed, and the rejection MUST NOT consume an upstream attempt. The limit is the `limits.request_body_bytes` setting of [SPEC-0006](../configuration/spec.md); see the Security Requirements section below.
 
 #### Scenario: Oversized body
 
@@ -124,12 +129,25 @@ Every endpoint that accepts a request body MUST enforce a configured size limit.
 
 ### Requirement: Unknown Fields Forwarded Unchanged
 
-Fields in a request body that switchman does not recognise MUST be forwarded upstream unchanged. Parsing MUST be additive: switchman reads the fields it needs for the request view and passes the rest through byte-for-byte, so new OpenAI-compatible fields reach backends without a switchman release.
+Fields in a request body that switchman does not recognise MUST reach the backend with their name and value unchanged, so new OpenAI-compatible fields work without a switchman release. Parsing MUST be additive: switchman reads the fields it needs for the request view and drops none.
+
+- When switchman changes nothing in the body, it MUST forward the bytes it received.
+- When it changes a field (for example `model`, for a backend that knows the model by another name), it MUST replace only that field. Every other top-level field MUST keep its value as the exact JSON text the client sent, nested content included. The order of the top-level fields and the whitespace between them MAY change.
 
 #### Scenario: Unknown field passes through
 
 - **WHEN** a request body contains a field switchman does not model (for example a vendor-specific `reasoning_effort` knob)
 - **THEN** the field appears in the body forwarded to the winning backend, unchanged
+
+#### Scenario: Body forwarded without changes
+
+- **WHEN** switchman has no field to change for the chosen backend
+- **THEN** the backend receives the same bytes the client sent
+
+#### Scenario: Number in an unknown field
+
+- **WHEN** a request contains `"seed": 12345678901234567890123` and switchman replaces `model`
+- **THEN** the backend receives `12345678901234567890123`, not `1.2345678901234568e+22`
 
 ### Requirement: Error Handling Standards
 
@@ -172,7 +190,7 @@ switchman is a loopback-or-LAN homelab proxy: it listens on `127.0.0.1:8080` by 
 
 ### Authentication
 
-When a token is configured, every request to `/v1/chat/completions` MUST present it (for example `Authorization: Bearer <token>`); a missing or wrong token MUST be rejected before routing. When no token is configured, the proxy MUST refuse to start on a non-loopback address, so the open endpoint is reachable from the host alone. The authenticated identity, when one is established, feeds the request view (`switchman.auth.identity`).
+The token is the `auth.token` setting of [SPEC-0006](../configuration/spec.md). When it is configured, every request to `/v1/chat/completions` MUST present it (for example `Authorization: Bearer <token>`); a missing or wrong token MUST be rejected before routing. When no token is configured, the proxy MUST refuse to start on a non-loopback address, so the open endpoint is reachable from the host alone. The authenticated identity, when one is established, feeds the request view (`switchman.auth.identity`).
 
 ### Rate Limiting
 
@@ -189,7 +207,7 @@ All HTTP responses MUST include the following security headers:
 
 ### Request Body Size Limits
 
-All endpoints that accept request bodies MUST enforce size limits. Default limit: 8 MiB, set by SPEC-0001; the limit is configurable, and base64 attachments may need a higher one. Bodies over the limit are rejected with 413 before parsing, bounding memory allocation per request.
+All endpoints that accept request bodies MUST enforce size limits. Default limit: 8 MiB, set by SPEC-0001; the limit is configurable (`limits.request_body_bytes`), and base64 attachments may need a higher one. Bodies over the limit are rejected with 413 before parsing, bounding memory allocation per request.
 
 ### CSRF Protection
 
