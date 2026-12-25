@@ -2,7 +2,7 @@
 
 ## Context
 
-switchman follows the 12-factor model: one binary, configuration in the environment and an optional TOML file ([ADR-0003](../../../adrs/ADR-0003-layered-12-factor-configuration.md)). The system is already implemented on `main`: `crates/switchman/src/config.rs` builds a figment chain (defaults, optional TOML file, environment) and `crates/switchman/src/main.rs` wires clap (`--config`/`-c`, `--check-config`). The workspace pins `clap` 4 (derive, env), `figment` 0.10 (env, toml), `serde` 1 and `toml` 0.9. This design records why the chain looks the way it does and how future settings will extend it.
+switchman follows the 12-factor model: one binary, configuration in the environment and an optional TOML file ([ADR-0003](../../../adrs/ADR-0003-layered-12-factor-configuration.md)). The first three layers are implemented on `main`: `crates/switchman/src/config.rs` builds a figment chain (defaults, optional TOML file, environment) and `crates/switchman/src/main.rs` wires clap (`--config`/`-c`, `--check-config`). Flags for single settings and the server that would use the configuration do not exist yet. The workspace pins `clap` 4 (derive, env), `figment` 0.10 (env, toml), `serde` 1 and `toml` 0.9. This design records why the chain looks the way it does and how future settings will extend it.
 
 ## Goals / Non-Goals
 
@@ -73,7 +73,7 @@ flowchart TD
     C -->|ok| P{"--check-config?"}
     C -->|error| X["stderr: invalid configuration<br/>exit non-zero"]
     P -->|yes| O[print resolved TOML<br/>exit zero]
-    P -->|no| S[serve with resolved config]
+    P -->|no| S[start the server<br/>not implemented, exits zero today]
 ```
 
 The chain runs once in `main`; the resolved `Config` is the single source of truth for the process lifetime.
@@ -81,12 +81,13 @@ The chain runs once in `main`; the resolved `Config` is the single source of tru
 ## Risks / Trade-offs
 
 - **Environment variables are strings** → figment parses each value before extraction, so `SWITCHMAN_LISTEN=9000` is a number and fails with an extraction error. Anything that parses as a string is accepted: `SWITCHMAN_LISTEN=garbage` passes `--check-config` today, because `listen` is a plain string and nothing checks that it is a socket address.
+- **A secret can leak through an error message** → figment prints the offending value in a type error, and an all-digit environment value arrives as a number. A token of digits would therefore fail startup and be printed. `auth.token` needs a type that accepts a number as text and hides its value in `Debug`, `Display` and serialization.
 - **Strict keys break on upgrade** → Adding a key is backwards compatible; removing or renaming one is a breaking change that `--check-config` in CI catches before deployment.
 - **Process-global environment in tests** → The unit tests serialise access to `SWITCHMAN_*` variables with a mutex, since the environment is global to the test binary.
 
 ## Open Questions
 
-- Extending the schema for routing, policy, classifiers and backends: how the `routing`, `policy`, `classifiers` and `backends` sections will look (nested tables? arrays of backends? CEL expressions inline or in separate files?) is not decided. The current schema is deliberately minimal (`listen`, `otel.endpoint`) so the extension can be designed against real router behaviour rather than guessed.
+- Extending the schema for routing, policy, classifiers and backends, including the attempt timeout, retries per candidate, in-flight cap and the policy and classifier deadlines: how the `routing`, `policy`, `classifiers` and `backends` sections will look (nested tables? arrays of backends? CEL expressions inline or in separate files?) is not decided. The current schema is deliberately minimal (`listen`, `otel.endpoint`) so the extension can be designed against real router behaviour rather than guessed.
 - Whether per-setting flags (`--listen`, `--otel-endpoint`, ...) will be added, and which settings deserve them.
 - Whether `--check-config` should also validate values semantically (for example that `otel.endpoint` parses as a URL) beyond figment's type extraction.
-- Whether secrets (backend API tokens) will live in the environment only, or get a dedicated section with file-permission guidance.
+- Whether secrets (`auth.token`, later backend API tokens) may be set in the file, with file-permission guidance, or in the environment only.

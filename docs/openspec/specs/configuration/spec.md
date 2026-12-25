@@ -12,7 +12,7 @@ implements: [ADR-0003]
 
 ## Overview
 
-switchman configures itself the 12-factor way: one binary, one small TOML file, environment variables, flags. This spec describes the configuration system as implemented on `main` in `crates/switchman/src/config.rs` and `crates/switchman/src/main.rs` (clap derive + figment, TOML file), and fixes the rules every future setting must follow: layered precedence, strict keys, and restart-to-apply. See [ADR-0003](../../../adrs/ADR-0003-layered-12-factor-configuration.md). There is no config database and no mutating admin API.
+switchman configures itself the 12-factor way: one binary, one small TOML file, environment variables, flags. This spec describes the configuration system in `crates/switchman/src/config.rs` and `crates/switchman/src/main.rs` (clap derive + figment, TOML file), and fixes the rules every future setting must follow: layered precedence, strict keys, and restart-to-apply. Not all of it is implemented; [Current Behaviour Reference](#current-behaviour-reference) says what is. See [ADR-0003](../../../adrs/ADR-0003-layered-12-factor-configuration.md). There is no config database and no mutating admin API.
 
 ## Requirements
 
@@ -23,7 +23,7 @@ Configuration MUST resolve in this order of increasing precedence:
 1. Built-in defaults
 2. The optional TOML config file, when one is named
 3. Environment variables with the `SWITCHMAN_` prefix, using `__` for nesting (for example `SWITCHMAN_OTEL__ENDPOINT` sets `otel.endpoint`)
-4. Command-line flags
+4. Command-line flags. No flag for a single setting exists yet; the only flag that affects resolution is `--config`
 
 A higher layer MUST override a lower one key by key, and layers MUST merge rather than replace: setting one key in a higher layer MUST NOT discard unrelated keys from lower layers. The implementation is figment: `Serialized::defaults(Config::with_defaults())`, merged with `Toml::file_exact(path)` when a path is given, merged with `Env::prefixed("SWITCHMAN_").split("__")`, then extracted.
 
@@ -95,7 +95,7 @@ There MUST be no configuration database and no mutating admin API. Configuration
 
 ### Requirement: File Format and Initial Keys
 
-The config file format MUST be TOML. The initial schema MUST contain exactly these keys, with these built-in defaults:
+The config file format MUST be TOML. The schema implemented today contains exactly these keys, with these built-in defaults:
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
@@ -108,6 +108,27 @@ Environment variables mirror the schema: `SWITCHMAN_LISTEN` sets `listen`, `SWIT
 
 - **WHEN** a TOML file contains only `listen = "0.0.0.0:9000"`
 - **THEN** `listen` resolves to `0.0.0.0:9000` and `otel.endpoint` keeps its default
+
+### Requirement: Keys for the HTTP Server
+
+[SPEC-0001](../request-routing/spec.md) and [SPEC-0005](../protocol-adapters/spec.md) need two more settings. **Neither is implemented**: there is no HTTP server yet, and today both keys fail startup as unknown. The change that adds the server MUST add them under these names:
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `auth.token` | string, secret | unset | Static bearer token. While it is unset, the proxy starts only on a loopback address |
+| `limits.request_body_bytes` | integer | `8388608` (8 MiB) | Largest accepted request body |
+
+`auth.token` is a secret. `--check-config` MUST show whether it is set but print a placeholder instead of its value, and no error, log line or span MAY contain the value. A token made of digits only MUST be accepted from every layer.
+
+#### Scenario: Token in the printed configuration
+
+- **WHEN** `SWITCHMAN_AUTH__TOKEN` is set and `switchman --check-config` runs
+- **THEN** the output shows that a token is configured and does not contain it
+
+#### Scenario: Token made of digits
+
+- **WHEN** `SWITCHMAN_AUTH__TOKEN` is set to a value of digits only
+- **THEN** startup succeeds and the value is used as a string
 
 ### Requirement: Error Handling Standards
 
@@ -125,7 +146,22 @@ All error-producing operations MUST follow structured error handling:
 
 ## Current Behaviour Reference
 
-The behaviour above is implemented, with one exception: the Error Handling Standards are only partly met. Errors name the layer and the key, but there are no sentinel error types yet and errors are plain text on stderr, not structured fields. `crates/switchman/src/config.rs` defines `Config { listen, otel }` and `Otel { endpoint }`, both `#[serde(default, deny_unknown_fields)]`, with `with_defaults()` supplying `127.0.0.1:8080` and `http://127.0.0.1:4317`, and `load()` building the figment chain (defaults, optional `Toml::file_exact`, `Env::prefixed("SWITCHMAN_").split("__")` with the `CONFIG` key filtered out). `crates/switchman/src/main.rs` defines the clap `Cli` (`--config`/`-c` with `env = "SWITCHMAN_CONFIG"`, and `--check-config`), prints the resolved config as pretty TOML under `--check-config`, and returns `ExitCode::SUCCESS` or `ExitCode::FAILURE`. Unit tests in `config.rs` cover defaults, a minimal file, the environment overriding defaults and the file, nesting, unknown keys in the file and in the environment, the path variable not being a setting, constant agreement between `SWITCHMAN_CONFIG` and the prefix constants, and the missing-file error. `tests/check_config.rs` runs the binary for the `--check-config` scenarios. The restart scenario has no test, because there is no server to keep running.
+This is what the code on `main` does. Anything else in this specification is a requirement for code that is still to be written.
+
+**Implemented**
+
+- `crates/switchman/src/config.rs` defines `Config { listen, otel }` and `Otel { endpoint }`, both `#[serde(default, deny_unknown_fields)]`. `with_defaults()` supplies `127.0.0.1:8080` and `http://127.0.0.1:4317`.
+- `load()` builds the figment chain for the first three layers: defaults, optional `Toml::file_exact`, `Env::prefixed("SWITCHMAN_").split("__")` with the `CONFIG` key filtered out.
+- `crates/switchman/src/main.rs` defines the clap `Cli`: `--config`/`-c` with `env = "SWITCHMAN_CONFIG"`, and `--check-config`, which prints the resolved config as pretty TOML. The exit code is `ExitCode::SUCCESS` or `ExitCode::FAILURE`.
+
+**Not implemented**
+
+- The flag layer. There are no flags for single settings, so nothing overrides the environment.
+- Serving. Without `--check-config` the binary resolves the configuration and exits `0`; it does not open `listen` or export to `otel.endpoint`. Holding the configuration for the process lifetime, and applying changes on restart, describe the future server.
+- The keys `auth.token` and `limits.request_body_bytes`.
+- Part of the Error Handling Standards. Errors name the layer and the key, but there are no sentinel error types, and errors are plain text on stderr, not structured fields.
+
+**Tests**: unit tests in `config.rs` cover defaults, a minimal file, the environment overriding defaults and the file, nesting, unknown keys in the file and in the environment, the path variable not being a setting, constant agreement between `SWITCHMAN_CONFIG` and the prefix constants, and the missing-file error. `tests/check_config.rs` runs the binary for the `--check-config` scenarios.
 
 ## Implementation Notes
 
