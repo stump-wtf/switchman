@@ -64,11 +64,13 @@ CI runs the same targets in a pinned `rust:1.96` image, plus a gitleaks scan.
 The Verus job is advisory until branch protection requires it.
 
 The decision core is verified with [Verus](https://github.com/verus-lang/verus).
-Proved: `start` and `step` are total (no panic); once a request commits to a
-backend it stays on it or ends; an attempt always points at a real candidate;
-the number of attempts is bounded by candidates times (retries plus one); no
-event leaves a finished request. Not proved: anything outside
-`switchman-core`, including the shell that feeds events to the machine.
+Proved, for any sequence of events: `start` and `step` are total (no panic);
+once a request commits to a backend it stays on it, and the outcome names that
+same backend; a request only ever commits to the candidate it is attempting; an
+attempt always points at a real candidate; the number of attempts is bounded by
+candidates times (retries plus one); no event leaves a finished request. Not
+proved: anything outside `switchman-core`, including the shell that feeds
+events to the machine.
 
 ## License
 

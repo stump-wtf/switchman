@@ -37,13 +37,23 @@ verus! {
 /// @joestump-agent 12/25/2026 - `BackendId` is an index into the candidate
 ///   list rather than a copied string: equality is then structural and the
 ///   solver does not need string axioms.
+///
+/// @joestump-agent 12/25/2026 - Strengthened the theorems after mutation testing.
+///   Five broken machines still verified, because the old lemmas let `Done`
+///   name any backend and bounded attempts for one `UpstreamError` step
+///   only. `lemma_request_keeps_its_backend` and
+///   `lemma_request_attempts_bounded` now cover a whole request from
+///   `start`. Also corrected the entry above: `BackendId` indexes the
+///   configured backends, not the candidate list.
 pub mod failover {
     // Only the specs and proofs need the prelude, and they are erased in a
     // normal build.
     #[cfg(verus_only)]
     use super::*;
 
-    /// Identifies one backend by its index into the ordered candidate list.
+    /// Identifies one backend by its index into the configured backend list.
+    /// This is not its position among the candidates: a router may offer
+    /// backend 2 first, so always read it through `Candidate::backend`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct BackendId {
         pub index: usize,
@@ -183,7 +193,8 @@ pub mod failover {
         }
     }
 
-    /// Attempts started so far in an `Attempting` state. It is 0 for the
+    /// Attempts that failed before the current one in an `Attempting` state,
+    /// so the current attempt is number `attempts_made + 1`. It is 0 for the
     /// other states, where it is not meaningful.
     pub open spec fn attempts_made(candidates: Seq<Candidate>, retries_per_candidate: usize, state: FailoverState) -> int {
         match state {
@@ -199,9 +210,38 @@ pub mod failover {
         candidates.len() as int * (retries_per_candidate as int + 1)
     }
 
-    /// True once the request has committed to `backend` or has ended.
-    pub open spec fn committed_to_or_done(state: FailoverState, backend: BackendId) -> bool {
-        (state is Committed && state->backend == backend) || state is Done
+    /// True while the request is committed to `backend`, and after it ended
+    /// with an outcome that names `backend`. `Exhausted` names no backend, so
+    /// it does not count: a committed request cannot end that way.
+    pub open spec fn served_by(state: FailoverState, backend: BackendId) -> bool {
+        match state {
+            FailoverState::Committed { backend: b } => b == backend,
+            FailoverState::Done { outcome: Outcome::Completed { backend: b } } => b == backend,
+            FailoverState::Done { outcome: Outcome::Errored { backend: b } } => b == backend,
+            _ => false,
+        }
+    }
+
+    /// How many attempts a sequence of events starts from `state`, not
+    /// counting one already under way. Every step that lands in `Attempting`
+    /// is one new upstream attempt.
+    pub open spec fn attempts_started(candidates: Seq<Candidate>, retries_per_candidate: usize, state: FailoverState, events: Seq<Event>) -> int
+        decreases events.len(),
+    {
+        if events.len() == 0 {
+            0
+        } else {
+            let next = step_spec(candidates, retries_per_candidate, state, events[0]);
+            let entered: int = match next {
+                Some(FailoverState::Attempting { .. }) => 1,
+                _ => 0,
+            };
+            let state = match next {
+                Some(next) => next,
+                None => state,
+            };
+            entered + attempts_started(candidates, retries_per_candidate, state, events.skip(1))
+        }
     }
 
     /// Enter the first attempt. Total: an empty candidate list ends
@@ -392,14 +432,14 @@ pub mod failover {
         }
     }
 
-    /// One step cannot change or leave a committed backend except to end
-    /// the request.
+    /// One step cannot change a committed backend. It can only end the
+    /// request, and the outcome then names that same backend.
     pub proof fn lemma_committed_stable_step(candidates: Seq<Candidate>, retries_per_candidate: usize, state: FailoverState, event: Event, next: FailoverState, backend: BackendId)
         requires
-            committed_to_or_done(state, backend),
+            served_by(state, backend),
             step_spec(candidates, retries_per_candidate, state, event) == Some(next),
         ensures
-            committed_to_or_done(next, backend),
+            served_by(next, backend),
     {
     }
 
@@ -415,12 +455,13 @@ pub mod failover {
 
     /// The invariant of ADR-0002 over a whole event sequence: once the
     /// request has committed to `backend`, after any number of further
-    /// events it is still committed to that same backend, or it is done.
+    /// events it is still committed to that same backend, or it ended with an
+    /// outcome that names it.
     pub proof fn lemma_committed_stable_run(candidates: Seq<Candidate>, retries_per_candidate: usize, start: FailoverState, events: Seq<Event>, backend: BackendId)
         requires
-            committed_to_or_done(start, backend),
+            served_by(start, backend),
         ensures
-            forall|i: int| 0 <= i <= events.len() ==> #[trigger] committed_to_or_done(
+            forall|i: int| 0 <= i <= events.len() ==> #[trigger] served_by(
                 run(candidates, retries_per_candidate, start, events.take(i)),
                 backend,
             ),
@@ -438,10 +479,10 @@ pub mod failover {
                 }
                 None => start,
             };
-            assert(committed_to_or_done(state, backend));
+            assert(served_by(state, backend));
             lemma_committed_stable_run(candidates, retries_per_candidate, state, events.skip(1), backend);
             assert forall|i: int| #![auto] 1 <= i <= events.len()
-                implies committed_to_or_done(run(candidates, retries_per_candidate, start, events.take(i)), backend) by {
+                implies served_by(run(candidates, retries_per_candidate, start, events.take(i)), backend) by {
                 let prefix = events.take(i);
                 assert(prefix.len() == i);
                 assert(prefix[0] == events[0]);
@@ -449,6 +490,90 @@ pub mod failover {
                 lemma_take_then_skip_is_skip_then_take(events, i);
             };
         }
+    }
+
+    /// A request starts on the first candidate with its full retry budget, or
+    /// ends exhausted when there is none. It never starts committed.
+    pub proof fn lemma_start_enters_first_attempt(candidates: Seq<Candidate>, retries_per_candidate: usize)
+        ensures
+            candidates.len() > 0 ==> start_spec(candidates, retries_per_candidate) == (FailoverState::Attempting {
+                index: 0,
+                remaining_retries: retries_per_candidate,
+            }),
+            candidates.len() == 0 ==> start_spec(candidates, retries_per_candidate) == (FailoverState::Done {
+                outcome: Outcome::Exhausted,
+            }),
+    {
+    }
+
+    /// Content and completion belong to the candidate being attempted: no
+    /// other backend can be committed to or credited with the response.
+    pub proof fn lemma_attempt_serves_its_own_candidate(candidates: Seq<Candidate>, retries_per_candidate: usize, state: FailoverState, event: Event, next: FailoverState)
+        requires
+            state is Attempting,
+            event is FirstContent || event is Completed,
+            step_spec(candidates, retries_per_candidate, state, event) == Some(next),
+        ensures
+            state->index < candidates.len(),
+            served_by(next, candidates[state->index as int].backend),
+            event is FirstContent ==> next is Committed,
+            event is Completed ==> next is Done,
+    {
+    }
+
+    /// Running all events is running the first `i` and then the rest.
+    proof fn lemma_run_split(candidates: Seq<Candidate>, retries_per_candidate: usize, start: FailoverState, events: Seq<Event>, i: int)
+        requires
+            0 <= i <= events.len(),
+        ensures
+            run(candidates, retries_per_candidate, start, events) == run(
+                candidates,
+                retries_per_candidate,
+                run(candidates, retries_per_candidate, start, events.take(i)),
+                events.skip(i),
+            ),
+        decreases i,
+    {
+        if i == 0 {
+            assert(events.skip(0) =~= events);
+        } else {
+            let state = match step_spec(candidates, retries_per_candidate, start, events[0]) {
+                Some(next) => next,
+                None => start,
+            };
+            let prefix = events.take(i);
+            assert(prefix[0] == events[0]);
+            lemma_run_step(candidates, retries_per_candidate, start, events);
+            lemma_run_step(candidates, retries_per_candidate, start, prefix);
+            lemma_take_then_skip_is_skip_then_take(events, i);
+            lemma_run_split(candidates, retries_per_candidate, state, events.skip(1), i - 1);
+            assert(events.skip(1).skip(i - 1) =~= events.skip(i));
+        }
+    }
+
+    /// The invariant of ADR-0002 for a whole request. If the request is
+    /// committed to `backend` after `i` events, then at every later point `j`
+    /// it is still served by `backend`.
+    pub proof fn lemma_request_keeps_its_backend(candidates: Seq<Candidate>, retries_per_candidate: usize, events: Seq<Event>, i: int, j: int, backend: BackendId)
+        requires
+            0 <= i <= j <= events.len(),
+            run(candidates, retries_per_candidate, start_spec(candidates, retries_per_candidate), events.take(i))
+                == (FailoverState::Committed { backend }),
+        ensures
+            served_by(
+                run(candidates, retries_per_candidate, start_spec(candidates, retries_per_candidate), events.take(j)),
+                backend,
+            ),
+    {
+        let start = start_spec(candidates, retries_per_candidate);
+        let committed = FailoverState::Committed { backend };
+        let prefix = events.take(j);
+        let rest = prefix.skip(i);
+        assert(prefix.take(i) =~= events.take(i));
+        lemma_run_split(candidates, retries_per_candidate, start, prefix, i);
+        lemma_committed_stable_run(candidates, retries_per_candidate, committed, rest, backend);
+        assert(rest.take(rest.len() as int) =~= rest);
+        assert(served_by(run(candidates, retries_per_candidate, committed, rest.take(rest.len() as int)), backend));
     }
 
     /// A failed attempt either spends one retry of the same candidate or
@@ -569,6 +694,71 @@ pub mod failover {
                 lemma_mul_basics(per_candidate);
                 assert((index + 1) * per_candidate == index * per_candidate + per_candidate);
             };
+        }
+    }
+
+    /// From any well-formed state, the attempts still to be started fit in
+    /// what is left of the limit, whatever events arrive.
+    proof fn lemma_attempts_started_bounded(candidates: Seq<Candidate>, retries_per_candidate: usize, state: FailoverState, events: Seq<Event>)
+        requires
+            wf(candidates, retries_per_candidate, state),
+            candidates.len() <= usize::MAX as int,
+        ensures
+            state is Attempting ==> attempts_made(candidates, retries_per_candidate, state) + 1 + attempts_started(
+                candidates,
+                retries_per_candidate,
+                state,
+                events,
+            ) <= attempt_limit(candidates, retries_per_candidate),
+            state !is Attempting ==> attempts_started(candidates, retries_per_candidate, state, events) == 0,
+        decreases events.len(),
+    {
+        if state is Attempting {
+            lemma_attempts_within_limit(candidates, retries_per_candidate, state);
+        }
+        if events.len() > 0 {
+            let event = events[0];
+            match step_spec(candidates, retries_per_candidate, state, event) {
+                Some(next) => {
+                    lemma_step_wf(candidates, retries_per_candidate, state, event, next);
+                    lemma_attempts_started_bounded(candidates, retries_per_candidate, next, events.skip(1));
+                    if next is Attempting {
+                        assert(state is Attempting && event is UpstreamError);
+                        lemma_attempts_bounded(candidates, retries_per_candidate, state, next);
+                    }
+                }
+                None => {
+                    lemma_attempts_started_bounded(candidates, retries_per_candidate, state, events.skip(1));
+                }
+            }
+        }
+    }
+
+    /// The bound for a whole request: whatever events arrive, the first
+    /// attempt plus every later one is at most candidates times (retries
+    /// plus one).
+    pub proof fn lemma_request_attempts_bounded(candidates: Seq<Candidate>, retries_per_candidate: usize, events: Seq<Event>)
+        requires
+            candidates.len() <= usize::MAX as int,
+        ensures
+            ({
+                let start = start_spec(candidates, retries_per_candidate);
+                let first: int = if start is Attempting { 1 } else { 0 };
+                first + attempts_started(candidates, retries_per_candidate, start, events) <= attempt_limit(
+                    candidates,
+                    retries_per_candidate,
+                )
+            }),
+    {
+        let start = start_spec(candidates, retries_per_candidate);
+        lemma_attempts_started_bounded(candidates, retries_per_candidate, start, events);
+        if start is Attempting {
+            assert(attempts_made(candidates, retries_per_candidate, start) == 0) by {
+                vstd::arithmetic::mul::lemma_mul_basics(retries_per_candidate as int + 1);
+            };
+        } else {
+            assert(candidates.len() == 0);
+            vstd::arithmetic::mul::lemma_mul_basics(retries_per_candidate as int + 1);
         }
     }
 
@@ -714,6 +904,35 @@ mod tests {
                     backend: BackendId { index: 0 }
                 }
             }
+        );
+    }
+
+    #[test]
+    fn commit_reports_the_backend_not_the_candidate_position() {
+        // A router may put a later backend first, so the two differ.
+        let cands: Vec<_> = [2, 0]
+            .into_iter()
+            .map(|index| super::failover::Candidate {
+                backend: BackendId { index },
+                reason: format!("backend {index}"),
+            })
+            .collect();
+        let s = super::failover::start(&cands, 0);
+        assert_eq!(
+            super::failover::step(&cands, 0, &s, Event::FirstContent),
+            Some(FailoverState::Committed {
+                backend: BackendId { index: 2 }
+            })
+        );
+        let s = super::failover::step(&cands, 0, &s, Event::UpstreamError)
+            .expect("event should be legal");
+        assert_eq!(
+            super::failover::step(&cands, 0, &s, Event::Completed),
+            Some(FailoverState::Done {
+                outcome: Outcome::Completed {
+                    backend: BackendId { index: 0 }
+                }
+            })
         );
     }
 
