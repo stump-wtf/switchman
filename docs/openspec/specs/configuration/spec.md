@@ -8,9 +8,7 @@ implements: [ADR-0003]
 
 ## Graph Edges
 
-- **Implements:** [ADR-0003](../../../adrs/ADR-0003-layered-12-factor-configuration.md) — layered 12-factor configuration with clap and figment (lands on branch `feat/adrs-core-decisions`)
-
-Cross-PR targets resolve once the owning branches merge.
+- **Implements:** [ADR-0003](../../../adrs/ADR-0003-layered-12-factor-configuration.md) — layered 12-factor configuration with clap and figment
 
 ## Overview
 
@@ -127,7 +125,7 @@ All error-producing operations MUST follow structured error handling:
 
 ## Current Behaviour Reference
 
-The behaviour above is implemented, not aspirational. `crates/switchman/src/config.rs` defines `Config { listen, otel }` and `Otel { endpoint }`, both `#[serde(default, deny_unknown_fields)]`, with `with_defaults()` supplying `127.0.0.1:8080` and `http://127.0.0.1:4317`, and `load()` building the figment chain (defaults, optional `Toml::file_exact`, `Env::prefixed("SWITCHMAN_").split("__")` with the `CONFIG` key filtered out). `crates/switchman/src/main.rs` defines the clap `Cli` (`--config`/`-c` with `env = "SWITCHMAN_CONFIG"`, and `--check-config`), prints the resolved config as pretty TOML under `--check-config`, and returns `ExitCode::SUCCESS` or `ExitCode::FAILURE`. Unit tests in `config.rs` cover each scenario above: defaults, environment override, nesting, the path variable not being a setting, constant agreement between `SWITCHMAN_CONFIG` and the prefix constants, and the missing-file error.
+The behaviour above is implemented, with one exception: the Error Handling Standards are only partly met. Errors name the layer and the key, but there are no sentinel error types yet and errors are plain text on stderr, not structured fields. `crates/switchman/src/config.rs` defines `Config { listen, otel }` and `Otel { endpoint }`, both `#[serde(default, deny_unknown_fields)]`, with `with_defaults()` supplying `127.0.0.1:8080` and `http://127.0.0.1:4317`, and `load()` building the figment chain (defaults, optional `Toml::file_exact`, `Env::prefixed("SWITCHMAN_").split("__")` with the `CONFIG` key filtered out). `crates/switchman/src/main.rs` defines the clap `Cli` (`--config`/`-c` with `env = "SWITCHMAN_CONFIG"`, and `--check-config`), prints the resolved config as pretty TOML under `--check-config`, and returns `ExitCode::SUCCESS` or `ExitCode::FAILURE`. Unit tests in `config.rs` cover defaults, a minimal file, the environment overriding defaults and the file, nesting, unknown keys in the file and in the environment, the path variable not being a setting, constant agreement between `SWITCHMAN_CONFIG` and the prefix constants, and the missing-file error. `tests/check_config.rs` runs the binary for the `--check-config` scenarios. The restart scenario has no test, because there is no server to keep running.
 
 ## Implementation Notes
 

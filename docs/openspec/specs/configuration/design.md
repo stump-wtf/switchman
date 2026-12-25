@@ -80,7 +80,7 @@ The chain runs once in `main`; the resolved `Config` is the single source of tru
 
 ## Risks / Trade-offs
 
-- **Environment variables are strings** → figment coerces to the struct's field types at extraction; a badly typed `SWITCHMAN_LISTEN` fails at startup with an extraction error, which `--check-config` surfaces before serving.
+- **Environment variables are strings** → figment parses each value before extraction, so `SWITCHMAN_LISTEN=9000` is a number and fails with an extraction error. Anything that parses as a string is accepted: `SWITCHMAN_LISTEN=garbage` passes `--check-config` today, because `listen` is a plain string and nothing checks that it is a socket address.
 - **Strict keys break on upgrade** → Adding a key is backwards compatible; removing or renaming one is a breaking change that `--check-config` in CI catches before deployment.
 - **Process-global environment in tests** → The unit tests serialise access to `SWITCHMAN_*` variables with a mutex, since the environment is global to the test binary.
 
