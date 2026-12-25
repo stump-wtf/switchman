@@ -1,0 +1,136 @@
+use std::path::PathBuf;
+
+use figment::{
+    Figment,
+    providers::{Env, Format, Serialized, Toml},
+};
+use serde::{Deserialize, Serialize};
+
+/// Where the router listens.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// Socket address to listen on.
+    pub listen: String,
+    /// Trace export.
+    pub otel: Otel,
+}
+
+impl Config {
+    fn with_defaults() -> Self {
+        Self {
+            listen: "127.0.0.1:8080".to_string(),
+            otel: Otel {
+                endpoint: "http://127.0.0.1:4317".to_string(),
+            },
+        }
+    }
+}
+
+/// OpenTelemetry export settings. `SWITCHMAN_OTEL__ENDPOINT` sets the
+/// endpoint.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Otel {
+    /// OTLP endpoint for traces.
+    pub endpoint: String,
+}
+
+/// Environment variable prefix. `listen` is `SWITCHMAN_LISTEN`.
+pub const ENV_PREFIX: &str = "SWITCHMAN_";
+/// Nested key separator in environment variables.
+pub const ENV_SPLIT: &str = "__";
+/// Environment variable holding the config file path, read by the CLI. It
+/// sits inside the prefix but names no setting, so the environment provider
+/// skips it.
+pub const CONFIG_PATH_KEY: &str = "CONFIG";
+/// The same variable's full name, which the `--config` flag reads.
+pub const CONFIG_PATH_ENV: &str = "SWITCHMAN_CONFIG";
+
+/// Resolves configuration in order of increasing precedence: built-in
+/// defaults, the optional config file, then environment variables.
+pub fn load(config_path: Option<&PathBuf>) -> Result<Config, Box<figment::Error>> {
+    let figment = Figment::from(Serialized::defaults(Config::with_defaults()));
+    let figment = match config_path {
+        Some(path) => figment.merge(Toml::file_exact(path)),
+        None => figment,
+    };
+    figment
+        .merge(
+            Env::prefixed(ENV_PREFIX)
+                .split(ENV_SPLIT)
+                .filter(|key| key.as_str() != CONFIG_PATH_KEY),
+        )
+        .extract()
+        .map_err(Box::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// Serializes tests that read or write `SWITCHMAN_*`, since the process
+    /// environment is global to the test binary.
+    static ENV: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn defaults_apply_with_no_file_and_no_env() {
+        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: no other test touches the environment while the lock is held.
+        unsafe { std::env::remove_var("SWITCHMAN_LISTEN") };
+        let config = load(None).expect("defaults resolve");
+        assert_eq!(config, Config::with_defaults());
+    }
+
+    #[test]
+    fn environment_overrides_defaults() {
+        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: no other test touches the environment while the lock is held.
+        unsafe { std::env::set_var("SWITCHMAN_LISTEN", "0.0.0.0:9000") };
+        let config = load(None).expect("env resolves");
+        // SAFETY: same lock, same guarantee.
+        unsafe { std::env::remove_var("SWITCHMAN_LISTEN") };
+        assert_eq!(config.listen, "0.0.0.0:9000");
+        assert_eq!(config.otel, Config::with_defaults().otel);
+    }
+
+    #[test]
+    fn nested_variable_sets_a_section() {
+        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: no other test touches the environment while the lock is held.
+        unsafe { std::env::set_var("SWITCHMAN_OTEL__ENDPOINT", "http://otel:4317") };
+        let config = load(None).expect("nested env resolves");
+        // SAFETY: same lock, same guarantee.
+        unsafe { std::env::remove_var("SWITCHMAN_OTEL__ENDPOINT") };
+        assert_eq!(config.otel.endpoint, "http://otel:4317");
+        assert_eq!(config.listen, Config::with_defaults().listen);
+    }
+
+    #[test]
+    fn config_path_variable_is_not_a_setting() {
+        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: no other test touches the environment while the lock is held.
+        unsafe { std::env::set_var("SWITCHMAN_CONFIG", "/nonexistent/switchman.toml") };
+        let config = load(None);
+        // SAFETY: same lock, same guarantee.
+        unsafe { std::env::remove_var("SWITCHMAN_CONFIG") };
+        assert_eq!(
+            config.expect("path variable is not a setting"),
+            Config::with_defaults()
+        );
+    }
+
+    #[test]
+    fn config_path_constants_agree() {
+        assert_eq!(CONFIG_PATH_ENV, format!("{ENV_PREFIX}{CONFIG_PATH_KEY}"));
+    }
+
+    #[test]
+    fn explicit_missing_file_is_an_error() {
+        let path = PathBuf::from("/nonexistent/switchman.toml");
+        let err = load(Some(&path)).unwrap_err();
+        assert!(err.to_string().contains("switchman.toml"), "{err}");
+    }
+}
