@@ -13,6 +13,8 @@
 #   first run failed because rust:1.96 does not carry them.
 # @joestump-agent 12/25/2026 - Add an advisory verify job. Branch protection
 #   does not require it yet, so it reports without gating.
+# @joestump-agent 12/25/2026 - Check the Verus archive against the digest GitHub
+#   publishes for the release asset before running anything from it.
 name: ci
 
 on:
@@ -78,10 +80,12 @@ jobs:
       - name: Install Verus
         run: |
           curl -fsSL -o verus.zip "${VERUS_URL}"
+          echo "${VERUS_SHA256}  verus.zip" | sha256sum -c -
           unzip -q verus.zip
           echo "$(pwd)/$(basename "$(unzip -Z1 verus.zip | head -1)")" >> "${GITHUB_PATH}"
         env:
           VERUS_URL: https://github.com/verus-lang/verus/releases/download/release/rolling/0.2026.12.23.ee52eac/verus-0.2026.12.23.ee52eac-x86-linux.zip
+          VERUS_SHA256: 74c95fa25b3f3b89a1eca5803a5da893f5015807344fd846372a1a022cde8096
       - run: make verify
 
   gitleaks:
