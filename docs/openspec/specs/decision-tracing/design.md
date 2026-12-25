@@ -33,14 +33,14 @@ switchman's four pillars start with OpenTelemetry traces of every decision ([ADR
 ### Span tree: request → classification, policy, routing, attempts
 
 **Choice**: One root span per request. Classification, policy evaluation and routing each get one child span. Every upstream attempt gets its own child span, numbered, including failed attempts before commit.
-**Rationale**: Failover only happens before the first content byte ([ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-first-content-byte.md)), so attempt spans map one-to-one onto state-machine transitions and the tree reads like the state machine: `Routing` → `Attempting(1)` → `Attempting(2)` → `Committed` → `Done`.
+**Rationale**: Failover only happens before the first content byte ([ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-first-content-byte.md)), so each attempt span matches one entry into `Attempting`, and the tree reads like the state machine: `Routing` → `Attempting(0)` → `Attempting(1)` → `Committed` → `Done`. A skipped candidate starts no attempt and gets no span; the request span records it with its reason.
 **Alternatives considered**:
 - One span for all attempts with events: rejected, per-attempt attributes (backend address, upstream trace id, usage) differ per attempt and belong on their own span.
 
 ### gen_ai.* names where they fit, switchman.* for router specifics
 
 **Choice**: Reuse GenAI semantic-convention attribute names (`gen_ai.operation.name`, `gen_ai.request.model`, `gen_ai.request.stream`, `gen_ai.usage.input_tokens`, `gen_ai.response.time_to_first_chunk`, and so on) for anything the conventions already cover, and `switchman.*` for router-specific data (candidates, winner, rejection reasons, policy result, labels, commit point).
-**Rationale**: Dashboards and collectors already understand the `gen_ai.*` family; inventing parallel names for the same concepts would fragment tooling. The conventions' span-name template (`{gen_ai.operation.name} {gen_ai.request.model}`) is adopted directly.
+**Rationale**: Dashboards and collectors already understand the `gen_ai.*` family; inventing parallel names for the same concepts would fragment tooling. The conventions' span-name template (`{gen_ai.operation.name} {gen_ai.request.model}`) is adopted directly. A `gen_ai.*` name is used only with the meaning the conventions give it. Their inference span covers a whole logical call, automatic retries included, and that is the request span here. `gen_ai.response.time_to_first_chunk` therefore belongs on the request span, and the figure for one attempt has its own name, `switchman.attempt.time_to_first_chunk`. The second one shows how fast a backend is; the first shows how long the client waited.
 **Alternatives considered**:
 - Pure `switchman.*` namespace: rejected, loses interop with existing GenAI dashboards.
 - Adopting the conventions wholesale including opt-in content attributes (`gen_ai.input.messages`): rejected for now, because switchman's rule is that attributes carry the request view and labels, not message text; whether to opt in per-deployment is an open question below.
@@ -79,10 +79,10 @@ sequenceDiagram
     S->>S: run classifiers(content), labels
     S->>S: classification span (labels)
     S->>K: evaluate_policy(view, labels)
-    K-->>S: allow/deny/error + reason
+    K-->>S: allow/deny/error + reason, permitted backends
     S->>S: policy span (result, reason)
     S->>K: route(view, labels, snapshot)
-    K-->>S: ordered candidates + reasons
+    K-->>S: ordered candidates + reasons, backends left out
     S->>S: routing span (candidates, rejections)
     loop each attempt until commit or exhaustion
         S->>S: attempt span n (backend, attempt number)
@@ -105,7 +105,7 @@ The core call chain is synchronous and pure; span creation, attribute recording 
 
 ## Open Questions
 
-- The OpenTelemetry GenAI semantic conventions were not checked for coverage of switchman's decision attributes. Whether they cover the router-specific data (candidates, winner, rejection reasons, policy result, commit point), or whether `switchman.*` names should replace parts of the `gen_ai.*` set, is unresolved. The conventions moved to their own repository (https://github.com/open-telemetry/semantic-conventions-genai) and are in Development status; a coverage audit against the current registry is needed before implementation freezes the attribute names. Every `gen_ai.*` name this specification uses was present in that registry on 2026-12-25; that says nothing about names it should use and does not.
+- The OpenTelemetry GenAI semantic conventions were not checked for coverage of switchman's decision attributes. Whether they cover the router-specific data (candidates, winner, rejection reasons, policy result, commit point), or whether `switchman.*` names should replace parts of the `gen_ai.*` set, is unresolved. The conventions moved to their own repository (https://github.com/open-telemetry/semantic-conventions-genai) and are in Development status; a coverage audit against the current registry is needed before implementation freezes the attribute names. Every `gen_ai.*` name this specification uses was present in that registry on 2026-12-25; that says nothing about names it should use and does not. One case is known: the registry lists the usage and response attributes on the inference span, which is the request span here, while this specification records them per attempt. Copying the committed attempt's values to the request span would let existing dashboards find them.
 - Whether to opt into the GenAI content attributes (`gen_ai.input.messages`, `gen_ai.output.messages`) per deployment, given switchman's rule that attributes carry the request view and labels rather than message text.
 - Whether the request span should also carry `gen_ai.conversation.id` when a client supplies one, or whether that belongs to a future capability.
 - Is a client-supplied `traceparent` continued or replaced by a new root? The spec asks for one root span per request, which continuing a client trace would break. [SPEC-0001](../request-routing/spec.md) defers the question here.

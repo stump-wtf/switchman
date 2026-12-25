@@ -32,7 +32,7 @@ Every inbound HTTP request MUST produce exactly one root span. The span name SHO
 
 ### Requirement: Child Spans for Each Decision Stage
 
-Each inbound request span MUST have child spans for the stages that ran, in this order when they run: classification, policy evaluation, routing, and one child span per upstream attempt. A request that fails over across three candidates MUST produce three attempt spans under the same request span.
+Each inbound request span MUST have child spans for the stages that ran, in this order when they run: classification, policy evaluation, routing, and one child span per upstream attempt. A request that makes three attempts MUST produce three attempt spans under the same request span, whether they went to three candidates or included a retry.
 
 #### Scenario: Failover across candidates
 
@@ -41,12 +41,12 @@ Each inbound request span MUST have child spans for the stages that ran, in this
 
 ### Requirement: Decision Attributes
 
-The decision MUST be recorded as span attributes: the ordered candidate list, the winner, the policy result, and the reason each loser was rejected. The winner is the backend that committed ([ADR-0007](../../../adrs/ADR-0007-trace-every-decision-with-opentelemetry.md)), not the first candidate, so it is recorded on the request span once known and left out when no backend committed. Concrete attribute names are listed in [Attribute Names](#attribute-names). Attributes MUST be set at span creation time when they are known, so sampling decisions can use them.
+The decision MUST be recorded as span attributes: the ordered candidate list, the winner, the policy result, the backends policy permitted when it limited them, and the reason each other backend lost or was never a candidate ([SPEC-0001](../request-routing/spec.md)). The winner is the backend that committed ([ADR-0007](../../../adrs/ADR-0007-trace-every-decision-with-opentelemetry.md)), not the first candidate, so it is recorded on the request span once known and left out when no backend committed. Concrete attribute names are listed in [Attribute Names](#attribute-names). Attributes MUST be set at span creation time when they are known, so sampling decisions can use them.
 
 #### Scenario: Candidate list and rejection reasons
 
-- **WHEN** routing returns `[vllm-main, ollama-fallback]` and `ollama-fallback` loses because the backend exposes no tools while the request defines tools
-- **THEN** the routing span records the ordered candidate list and a rejection reason for `ollama-fallback` naming the missing capability, and the request span records `vllm-main` as the winner once it commits
+- **WHEN** `vllm-main` and `ollama-fallback` are configured, and `ollama-fallback` is not eligible because its tool listing lacks a tool the request defines
+- **THEN** the routing span records the candidate list `[vllm-main]` and the rejection reason `missing_tool` for `ollama-fallback`, and the request span records `vllm-main` as the winner once it commits
 
 #### Scenario: Winner after a failover
 
@@ -57,6 +57,17 @@ The decision MUST be recorded as span attributes: the ordered candidate list, th
 
 - **WHEN** policy evaluation denies the request
 - **THEN** the policy span records the deny result and the policy's reason, and the request span records the same policy result
+
+### Requirement: Time to First Chunk
+
+For a streaming request the request span SHALL record `gen_ai.response.time_to_first_chunk`: the seconds from the start of the request span to the first content or tool-call delta, including failed attempts, retries and the time between them. The GenAI conventions define the attribute that way, for the whole logical operation, so it MUST NOT be used for a single attempt.
+
+Each attempt span SHALL record `switchman.attempt.time_to_first_chunk`: the seconds from the start of that attempt to its first content or tool-call delta. Neither attribute SHALL be set when no such delta arrived.
+
+#### Scenario: First chunk after a failover
+
+- **WHEN** the attempt on `vllm-main` fails after 2.0 s without a content delta, and `ollama-fallback` sends its first content delta 0.5 s after its own attempt starts
+- **THEN** the request span records at least 2.5 s, the second attempt span records 0.5 s, and the first attempt span records no value
 
 ### Requirement: Upstream Trace Context Propagation
 
@@ -144,8 +155,10 @@ All concurrent operations MUST follow safe concurrency patterns:
 | `switchman.prompt.tokens` | int | Estimated prompt tokens (exact counts live on the attempt span) |
 | `switchman.tool.names` | string[] | Tool names defined in the request |
 | `switchman.auth.identity` | string | Authenticated identity, when one is established |
+| `gen_ai.response.time_to_first_chunk` | double | Seconds from the start of the request to the first content or tool-call delta, failed attempts included; streaming requests only |
 | `switchman.winner` | string | Backend that committed; absent when none did |
 | `switchman.policy.result` | string | `allow`, `deny` or `error` |
+| `switchman.candidate.skips` | any | Candidates passed over without an attempt after routing, with the reason, e.g. `[{"backend":"ollama-fallback","reason":"circuit_open"}]` |
 
 **Classification span**
 
@@ -160,19 +173,20 @@ All concurrent operations MUST follow safe concurrency patterns:
 |---|---|---|
 | `switchman.policy.result` | string | `allow`, `deny` or `error` |
 | `switchman.policy.reason` | string | Reason text when denied or in error |
+| `switchman.policy.backends` | string[] | Backends policy permitted; absent when it did not limit them |
 
 **Routing span**
 
 | Attribute | Type | Notes |
 |---|---|---|
 | `switchman.candidates` | string[] | Ordered candidate backend names |
-| `switchman.candidate.rejections` | any | Per-loser reasons, e.g. `[{"backend":"ollama-fallback","reason":"missing tool support"}]` |
+| `switchman.candidate.rejections` | any | Backends that were not eligible, with the reason, e.g. `[{"backend":"ollama-fallback","reason":"missing_tool"}]` |
 
 **Attempt span (one per attempt)**
 
 | Attribute | Type | Notes |
 |---|---|---|
-| `switchman.attempt.number` | int | 1-based attempt index |
+| `switchman.attempt.number` | int | 1-based attempt index; a retry of the same backend is a new attempt |
 | `switchman.backend` | string | Backend name |
 | `gen_ai.provider.name` | string | `openai` for OpenAI-compatible backends, `ollama` for Ollama, per the GenAI well-known values |
 | `gen_ai.request.model` | string | Model requested of this backend |
@@ -182,7 +196,7 @@ All concurrent operations MUST follow safe concurrency patterns:
 | `gen_ai.response.finish_reasons` | string[] | Finish reasons, e.g. `["stop"]` |
 | `gen_ai.usage.input_tokens` | int | Exact input tokens, when the backend reports them |
 | `gen_ai.usage.output_tokens` | int | Exact output tokens, when the backend reports them |
-| `gen_ai.response.time_to_first_chunk` | double | Seconds to first content chunk, streaming requests |
+| `switchman.attempt.time_to_first_chunk` | double | Seconds from the start of this attempt to its first content or tool-call delta; streaming requests only |
 | `switchman.committed` | boolean | True once the first content byte was forwarded |
 | `switchman.upstream.trace_id` | string | Upstream trace id, when exposed |
 | `error.type` | string | Error class when the attempt ended in an error |
