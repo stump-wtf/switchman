@@ -1,0 +1,92 @@
+# Design: Configuration
+
+## Context
+
+switchman follows the 12-factor model: one binary, configuration in the environment and an optional TOML file ([ADR-0003](../../../adrs/ADR-0003-layered-12-factor-configuration.md)). The system is already implemented on `main`: `crates/switchman/src/config.rs` builds a figment chain (defaults, optional TOML file, environment) and `crates/switchman/src/main.rs` wires clap (`--config`/`-c`, `--check-config`). The workspace pins `clap` 4 (derive, env), `figment` 0.10 (env, toml), `serde` 1 and `toml` 0.9. This design records why the chain looks the way it does and how future settings will extend it.
+
+## Goals / Non-Goals
+
+### Goals
+
+- Four resolution layers with clear precedence: defaults, optional TOML file, `SWITCHMAN_` environment variables (`__` nesting), flags.
+- Strict keys: unknown fields fail at startup, in every layer.
+- `SWITCHMAN_CONFIG` names the file without becoming a setting of its own.
+- `--check-config` resolves and prints the effective configuration as TOML for CI and container entrypoints.
+- Restart-to-apply: no runtime mutation, no admin API, no database.
+
+### Non-Goals
+
+- Hot reload or file watching.
+- Secret management beyond what the environment already provides.
+- A configuration UI or persistence layer.
+
+## Decisions
+
+### figment as the resolver, one chain per process
+
+**Choice**: Resolution is a single figment chain: `Serialized::defaults(Config::with_defaults())`, then `Toml::file_exact(path)` when a path is named, then `Env::prefixed("SWITCHMAN_").split("__")`, then `.extract()`.
+**Rationale**: figment merges providers key by key, which is exactly the layered-override semantics required, and its error type carries enough context (layer, key) to make failures attributable. One chain means one place to reason about precedence.
+**Alternatives considered**:
+- Hand-rolled layering: rejected, re-implements merge semantics figment already has.
+- `config` crate: rejected, figment's provider model maps cleanly onto defaults/file/env and it is already chosen in the brief.
+
+### `Toml::file_exact` for named files, defaults when unnamed
+
+**Choice**: When a config file is named (via `--config` or `SWITCHMAN_CONFIG`), figment's `Toml::file_exact` is used, so a missing file is a hard error. When no file is named, no TOML provider is added and configuration comes from environment and defaults.
+**Rationale**: `file_exact` distinguishes "no file wanted" from "file wanted but missing", which the plain `Toml::file` provider blurs. An operator who points switchman at a config path expects a failure if it is not there, not silent default behaviour.
+**Alternatives considered**:
+- Optional-tolerant file loading: rejected, hides typos in the path at startup.
+
+### Environment provider filters the path variable
+
+**Choice**: `Env::prefixed("SWITCHMAN_").split("__")` runs with `.filter(|key| key != "CONFIG")`, so `SWITCHMAN_CONFIG` feeds the CLI (clap reads it as the flag's env source) but never appears as a setting. A test asserts the two constants agree: `CONFIG_PATH_ENV == format!("{ENV_PREFIX}{CONFIG_PATH_KEY}")`.
+**Rationale**: The variable lives inside the prefix by naming convention, but it names a file, not a value. Without the filter it would leak into extraction as a bogus key.
+**Alternatives considered**:
+- A different prefix for the path variable (for example `SWITCHMAN_CONFIG_FILE` outside the settings namespace): rejected, the brief fixes `SWITCHMAN_CONFIG`, and the filter is one line.
+
+### `deny_unknown_fields` on every struct
+
+**Choice**: `Config` and `Otel` both carry `#[serde(deny_unknown_fields)]` (and `#[serde(default)]` so partial layers still extract). Unknown keys in the TOML file, or in environment variables that map to struct fields, fail at startup.
+**Rationale**: Homelab users edit small files by hand; a typo like `listn` should fail loudly at startup rather than silently do nothing. Strictness also makes `--check-config` a real validator.
+**Alternatives considered**:
+- Lenient parsing with warnings: rejected, warnings get ignored and the config drifts from intent.
+
+### Flags sit above environment, today only via `--config`
+
+**Choice**: The flag layer is the top of the precedence order. Today the only flag that affects resolution is `--config`, which selects the file layer; per-setting flags (for example `--listen`) are not implemented and would be merged above the environment layer when added.
+**Rationale**: Keeps the current binary honest about what it does while leaving the precedence order fixed for the future. clap's `env` attribute already lets individual flags read `SWITCHMAN_*` variables, which is the mechanism per-setting flags will use.
+
+### Restart applies changes
+
+**Choice**: Configuration is resolved once at startup and held for the process lifetime. There is no reload, no admin API and no database.
+**Rationale**: A restart is the simplest correct way to apply a change, and it matches the single-binary homelab shape. File watching adds edge cases (partial reads, mid-stream reloads) that are not worth it yet.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    D[built-in defaults<br/>listen=127.0.0.1:8080<br/>otel.endpoint=http://127.0.0.1:4317] --> F{figment chain}
+    T[TOML file<br/>Toml::file_exact, when named] --> F
+    E[environment<br/>SWITCHMAN_ prefix, __ nesting,<br/>CONFIG key filtered out] --> F
+    L["flags<br/>--config selects the file layer,<br/>per-setting flags future"] --> F
+    F -->|extract| C["Config struct<br/>deny_unknown_fields"]
+    C -->|ok| P{"--check-config?"}
+    C -->|error| X["stderr: invalid configuration<br/>exit non-zero"]
+    P -->|yes| O[print resolved TOML<br/>exit zero]
+    P -->|no| S[serve with resolved config]
+```
+
+The chain runs once in `main`; the resolved `Config` is the single source of truth for the process lifetime.
+
+## Risks / Trade-offs
+
+- **Environment variables are strings** → figment coerces to the struct's field types at extraction; a badly typed `SWITCHMAN_LISTEN` fails at startup with an extraction error, which `--check-config` surfaces before serving.
+- **Strict keys break on upgrade** → Adding a key is backwards compatible; removing or renaming one is a breaking change that `--check-config` in CI catches before deployment.
+- **Process-global environment in tests** → The unit tests serialise access to `SWITCHMAN_*` variables with a mutex, since the environment is global to the test binary.
+
+## Open Questions
+
+- Extending the schema for routing, policy, classifiers and backends: how the `routing`, `policy`, `classifiers` and `backends` sections will look (nested tables? arrays of backends? CEL expressions inline or in separate files?) is not decided. The current schema is deliberately minimal (`listen`, `otel.endpoint`) so the extension can be designed against real router behaviour rather than guessed.
+- Whether per-setting flags (`--listen`, `--otel-endpoint`, ...) will be added, and which settings deserve them.
+- Whether `--check-config` should also validate values semantically (for example that `otel.endpoint` parses as a URL) beyond figment's type extraction.
+- Whether secrets (backend API tokens) will live in the environment only, or get a dedicated section with file-permission guidance.
