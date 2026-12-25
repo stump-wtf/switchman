@@ -1,12 +1,15 @@
 # switchman CI: lint + test + secret scan.
 #
 # Runs the same `make` targets as local development. The Rust jobs run in a
-# pinned official Rust image, which carries cargo, clippy, rustfmt and make
-# but no node, so checkout is a plain git fetch instead of actions/checkout.
-# It fetches anonymously, which works while the repository is public; a
-# private one would need the job token on the remote URL.
+# pinned official Rust image, which carries cargo and make but no node, so
+# checkout is a plain git fetch instead of actions/checkout. It fetches
+# anonymously, which works while the repository is public; a private one
+# would need the job token on the remote URL. The image no longer ships
+# rustfmt or clippy, so lint installs them.
 #
 # @joestump-agent 12/25/2026 - Added with the scaffold.
+# @joestump-agent 12/25/2026 - Install rustfmt and clippy in the lint job; the
+#   first run failed because rust:1.96 does not carry them.
 name: ci
 
 on:
@@ -35,6 +38,8 @@ jobs:
           git fetch -q --depth=1 origin "${GITHUB_REF}" \
             || git fetch -q --depth=1 origin "${GITHUB_SHA}"
           git checkout -q --detach FETCH_HEAD
+      - name: Install rustfmt and clippy
+        run: rustup component add rustfmt clippy
       - run: make lint
 
   test:
