@@ -5,11 +5,14 @@
 # checkout is a plain git fetch instead of actions/checkout. It fetches
 # anonymously, which works while the repository is public; a private one
 # would need the job token on the remote URL. The image no longer ships
-# rustfmt or clippy, so lint installs them.
+# rustfmt or clippy, so lint installs them. The verify job adds Verus the
+# same way, from its release archive.
 #
 # @joestump-agent 12/25/2026 - Added with the scaffold.
 # @joestump-agent 12/25/2026 - Install rustfmt and clippy in the lint job; the
 #   first run failed because rust:1.96 does not carry them.
+# @joestump-agent 12/25/2026 - Add an advisory verify job. Branch protection
+#   does not require it yet, so it reports without gating.
 name: ci
 
 on:
@@ -56,6 +59,30 @@ jobs:
             || git fetch -q --depth=1 origin "${GITHUB_SHA}"
           git checkout -q --detach FETCH_HEAD
       - run: make test
+
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    container:
+      image: rust:1.96
+    steps:
+      - name: checkout
+        run: |
+          git init -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          git fetch -q --depth=1 origin "${GITHUB_REF}" \
+            || git fetch -q --depth=1 origin "${GITHUB_SHA}"
+          git checkout -q --detach FETCH_HEAD
+      - name: Install the Rust toolchain Verus is built against
+        run: rustup toolchain install 1.100.1
+      - name: Install Verus
+        run: |
+          curl -fsSL -o verus.zip "${VERUS_URL}"
+          unzip -q verus.zip
+          echo "$(pwd)/$(basename "$(unzip -Z1 verus.zip | head -1)")" >> "${GITHUB_PATH}"
+        env:
+          VERUS_URL: https://github.com/verus-lang/verus/releases/download/release/rolling/0.2026.12.23.ee52eac/verus-0.2026.12.23.ee52eac-x86-linux.zip
+      - run: make verify
 
   gitleaks:
     name: gitleaks
