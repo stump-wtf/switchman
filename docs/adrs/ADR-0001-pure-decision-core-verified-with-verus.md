@@ -43,10 +43,15 @@ binary reads bytes, calls the core with plain values, and writes bytes. Time,
 network and randomness enter the core as arguments (a health and latency snapshot
 passed by value, a clock reading), never as effects.
 
-Verification is Verus, pinned to release `release/rolling/0.2026.12.23.ee52eac`.
+Verification is Verus, pinned to the weekly release `release/0.2026.12.20.7c69201`.
+Rolling releases are not used: Verus deletes a rolling archive when the next one ships,
+and CI could then no longer download it.
+
 Functions carry preconditions, postconditions and invariants where the proof pays
 for itself (the failover state machine, policy outcome composition); the rest of
-the core is held to the discipline by the crate boundary and plain tests.
+the core is held to the discipline by the crate boundary and plain tests. The
+failover state machine is the only part proven so far. The router and policy code
+does not exist yet, and being in the core makes it provable, not proven.
 
 ### What Verus cannot cover
 
@@ -63,14 +68,14 @@ the core is held to the discipline by the crate boundary and plain tests.
 
 * Proof effort on the shell. The shell is kept thin enough to review by eye.
 * Proofs of liveness or timing. Deadlines, the circuit breaker's decay and the
-  retry budget are verified as pure functions of their inputs, not as real-time
-  behaviour.
+  retry budget can be verified as pure functions of their inputs, not as real-time
+  behaviour. Of these, only the retry budget is proven today.
 * A single toolchain. Contributors who want to run the proofs install a second one.
 
 ### Consequences
 
-* Good, because one verifier and one proof language cover routing, policy outcome
-  handling and failover.
+* Good, because one verifier and one proof language can cover routing, policy
+  outcome handling and failover.
 * Good, because the core's tests are plain synchronous tests: no runtime, no
   timeouts, deterministic.
 * Good, because the shell is replaceable without touching a proof.
@@ -147,19 +152,19 @@ flowchart LR
         RV --> C
         C --> UP[Upstream attempt]
     end
-    subgraph core["switchman-core (pure, sync, no I/O; verified with Verus)"]
+    subgraph core["switchman-core (pure, sync, no I/O)"]
         R[Router: candidates] --> SM[Failover state machine]
         P[CEL policy: allow, deny, error] --> SM
     end
     C[Core calls] --> R
     C --> P
-    V[Verus, pinned release] -. verifies .-> core
+    V[Verus, pinned release] -. proven today .-> SM
 ```
 
 ## More Information
 
 * ADR-0002 extends this decision: the failover state machine is the first part of
   the core to be verified.
-* SPEC-0001 (request-routing) and SPEC-0002 (policy-evaluation) implement the
-  verified functions described here.
+* SPEC-0001 (request-routing) and SPEC-0002 (policy-evaluation) specify the core
+  functions described here.
 * [Verus on GitHub](https://github.com/verus-lang/verus)
