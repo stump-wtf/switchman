@@ -54,13 +54,22 @@ An expression yields one of:
 
 * `allow`
 * `deny`, with a reason string that is traced and returned to the client
-* `error`: the expression raised, hit its deadline or returned a value that is
-  not a boolean.
+* `error`: the expression raised, hit its deadline or returned a value of the
+  wrong type.
 
 `error` is treated as **deny**: policy fails closed. Evaluation runs under a
 deadline; an expression that exceeds it yields `error`. With several policies
 applicable to a request, any `deny` or `error` denies, and the reasons are
 combined.
+
+### Limiting backends
+
+A policy may also name the backends a request is allowed to use, with a second
+expression over the same two inputs, for example
+`has(labels.topic) && labels.topic == 'code' ? ['gpu'] : ['gpu', 'cpu']`. Policy runs
+before routing, so the expression limits and does not order: the order belongs to the
+router (ADR-0005). A name that is not a configured backend is an `error`, and an empty
+list is a `deny`.
 
 ### Consequences
 
@@ -68,7 +77,7 @@ combined.
   by accident; it is not in the input type.
 * Good, because every expression terminates and the language has no state.
 * Good, because evaluation is a pure function of (view, labels), so it lives in
-  the verified core.
+  the decision core.
 * Bad, because anything that depends on content needs a classifier first, even
   for a simple keyword rule.
 * Bad, because terminating is not the same as cheap: three nested `all` macros over
@@ -76,16 +85,15 @@ combined.
   interrupt handle that `cel` polls on every loop iteration; with a 10 ms deadline
   the same expression stopped at 10 ms. The deadline stays cooperative: a single
   function call outside a loop finishes before it is noticed.
-* Bad, because the interpreter is third-party code the Verus proofs do not cover;
-  the core proves only how outcomes are handled, never that an expression is
-  correct.
+* Bad, because the interpreter is third-party code that Verus proofs cannot cover;
+  the core can prove how outcomes are handled, never that an expression is correct.
 
 ### Confirmation
 
 * The core's policy input type has no content field; review of `switchman-core`.
 * Tests in SPEC-0002: an expression that raises denies; an expression that
-  exceeds the deadline denies; a non-boolean result denies; an unknown variable
-  denies.
+  exceeds the deadline denies; a result of the wrong type denies; an unknown
+  variable denies; an unknown backend name denies.
 * Policy result, and the reason for a deny, are span attributes (ADR-0007).
 
 ## Pros and Cons of the Options
@@ -167,7 +175,7 @@ flowchart LR
     PE -- false --> D["deny(reason)"]
     PE -- raise, timeout, non-boolean --> E[error]
     E -. fail closed .-> D
-    A --> RT[Routing: candidates]
+    A -->|permitted backends| RT[Routing: ordered candidates]
     D --> R403[Return error to client]
 ```
 
