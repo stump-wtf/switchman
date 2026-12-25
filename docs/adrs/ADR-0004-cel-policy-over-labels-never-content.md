@@ -66,14 +66,16 @@ combined.
 
 * Good, because content cannot leak into a policy expression, a trace or a log
   by accident; it is not in the input type.
-* Good, because the language is bounded and has no loops or state.
+* Good, because every expression terminates and the language has no state.
 * Good, because evaluation is a pure function of (view, labels), so it lives in
   the verified core.
 * Bad, because anything that depends on content needs a classifier first, even
   for a simple keyword rule.
-* Bad, because the deadline is enforced by switchman, around the call, not by a
-  static bound on the expression; a pathological expression is cut off at
-  runtime, not rejected up front.
+* Bad, because the deadline is enforced by switchman, around the call.
+  `cel-interpreter` 0.10 has no hook to interrupt an evaluation, so an expression
+  that is already running finishes before the deadline is noticed. Terminating is
+  not the same as cheap: three nested `all` macros over a 200-element list took
+  2 seconds on a laptop.
 * Bad, because the interpreter is third-party code the Verus proofs do not cover;
   the core proves only how outcomes are handled, never that an expression is
   correct.
@@ -96,7 +98,7 @@ implementation.
 
 * Good, because known from Kubernetes (admission and validation rules) and
   Envoy.
-* Good, because an expression is one line: `has(req.auth) && req.auth.team == "family"`.
+* Good, because an expression is one line: `has(request.auth) && request.auth.team == "family"`.
 * Good, because evaluation is a library call with no I/O.
 * Bad, because a deadline must be configured and enforced by the caller.
 * Bad, because it is a third-party interpreter, not the reference C++ one;
@@ -118,8 +120,8 @@ The language of Open Policy Agent.
 
 The policy language of AWS Verified Permissions.
 
-* Good, because it is designed for authorization, with a sound type system and
-  a verified Rust implementation.
+* Good, because it is designed for authorization, with a policy validator and a
+  Rust implementation tested against a formal model.
 * Bad, because it is authorization-shaped: principals, actions and resources.
   "Deny if the classifier labels this as code" and "model == x" are not natural
   Cedar policies.
@@ -133,6 +135,24 @@ Design a small language and write a parser for it.
 * Bad, because we would own a parser, its error messages, its type checking and
   its safety story.
 * Bad, because nobody knows it in advance, unlike CEL.
+
+## Risks
+
+`cel-interpreter` stopped at 0.10.0 in July 2025. The same project now publishes
+the interpreter as [`cel`](https://crates.io/crates/cel), at 0.16.1 on 2026-12-25.
+The two were run side by side, and the differences matter to a policy that must
+fail closed:
+
+| Behaviour | `cel-interpreter` 0.10.0 | `cel` 0.16.1 |
+|---|---|---|
+| `labels['risk'] != 'high'` when no classifier set `risk` | `true`: an allow rule fails **open** | error: fails closed |
+| `labels.risk != 'high'` in the same case | error: fails closed | error: fails closed |
+| Compiling a malformed expression such as `a &&` | panics | returns a parse error |
+| Stopping a running evaluation | not possible | interrupt handle and iteration budget |
+
+This ADR decides for CEL, not for a crate version. Moving to `cel` before any
+policy code is written is recommended and is the maintainer's call. If 0.10 stays,
+SPEC-0002 has to reject index access on `labels` at startup.
 
 ## Architecture Diagram
 
