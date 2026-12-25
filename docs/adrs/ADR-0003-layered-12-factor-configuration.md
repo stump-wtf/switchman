@@ -99,10 +99,11 @@ from files and environment.
 * Good, because one dependency and one API.
 * Good, because it supports more file formats than TOML.
 * Bad, because it does not parse a command line, so clap is needed anyway.
-* Bad, because its file detection is optional (`Path::new(..).join(..)` style),
-  which makes "must exist when named" a manual check.
-* Bad, because it holds untyped values until `try_into`, losing track of which
-  layer set a key.
+* Neutral, because a file source is required unless it is marked
+  `required(false)`, so "must exist when named" works there too.
+* Neutral, because each value records the origin it came from, so it can also say
+  which layer set a key. It has no advantage over figment that would justify
+  replacing working code.
 
 ### A single hand-rolled loader
 
