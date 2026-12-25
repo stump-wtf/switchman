@@ -1,0 +1,255 @@
+---
+status: draft
+date: 2026-12-25
+implements: [ADR-0002, ADR-0005]
+requires: [SPEC-0002, SPEC-0003]
+---
+
+# SPEC-0001: Request Routing
+
+## Graph Edges
+
+- **Implements:** [ADR-0002](../../adrs/ADR-0002-fail-over-only-before-first-content-byte.md): fail over only before the first content byte
+- **Implements:** [ADR-0005](../../adrs/ADR-0005-pluggable-routing-returns-ordered-candidates.md): pluggable routing returns an ordered candidate list
+- **Requires:** [SPEC-0002](../policy-evaluation/spec.md): policy evaluation may filter, reorder or pin the candidate list
+- **Requires:** [SPEC-0003](../classification/spec.md): classification produces the labels that routers and policy read
+
+## Overview
+
+Request routing turns one `/v1/chat/completions` request into an attempt on one
+**backend**, and into a new attempt on another backend when the first fails early. A
+**router** proposes ordered **candidates**; policy may rewrite that list; a state
+machine works through it. Only the state machine decides to fail over, so a router stays
+a pure function (ADR-0005) and "the committed backend never changes" is enforceable
+(ADR-0002). The decision core holds the router signature, the state machine and the
+guard rules; the shell owns HTTP, the upstream connection, SSE parsing and clocks.
+
+## Requirements
+
+### Requirement: Ordered Candidate List with Reasons
+
+A router SHALL return an ordered list of candidates in preferred failover order. Each
+candidate SHALL carry a backend identifier and a reason string recording why it was
+chosen. A backend SHALL appear at most once. The list MAY be empty.
+
+#### Scenario: Two viable backends
+
+- **WHEN** the static priority router is configured with `a` before `b` and both are eligible
+- **THEN** the list is `[a, b]` and each entry names the rule that selected it
+
+### Requirement: Router as a Pure Function
+
+A router SHALL be a pure, synchronous function of the request view, the labels and a
+health snapshot passed by value. It MUST NOT perform I/O, read a clock, hold mutable
+state or decide to fail over, retry or commit. Equal inputs SHALL produce an equal list.
+
+#### Scenario: Deterministic output
+
+- **WHEN** a router is called twice with equal request view, labels and snapshot
+- **THEN** both calls return identical ordered lists
+
+### Requirement: Built-in Routers
+
+The binary SHALL ship three built-in routers, exactly one of which is used per request:
+
+- **static priority**: candidates in configured order, omitting backends the snapshot reports unavailable.
+- **least-latency (EWMA)**: candidates in ascending order of the exponentially weighted moving average of latency held in the snapshot; a backend without observations MUST be placed at the median.
+- **capability match**: only backends that serve the requested tools and context length; ties resolved in static priority order.
+
+When no router is named, static priority SHALL be used. A cost-aware router is out of scope.
+
+#### Scenario: Least-latency reorders
+
+- **WHEN** `a` has an EWMA of 900 ms and `b` an EWMA of 120 ms
+- **THEN** the least-latency router returns `[b, a]` with reasons citing the latencies
+
+#### Scenario: Capability match drops a backend
+
+- **WHEN** the request names a tool that `a` does not serve and `b` does
+- **THEN** the result contains `b` and not `a`
+
+### Requirement: Routing States
+
+The state machine SHALL have exactly four states: `Routing`, `Attempting(n)`,
+`Committed(backend)` and `Done`, where `n` indexes the candidate list. A request SHALL
+start in `Routing`; `Done` is terminal. Every transition SHALL be a pure function from
+(state, event) to (next state, effect).
+
+#### Scenario: Happy path
+
+- **WHEN** the router returns `[a, b]` and `a` produces a content delta
+- **THEN** the states are `Routing`, `Attempting(0)`, `Committed(a)`, `Done`
+
+### Requirement: Failover Only in Attempting
+
+The machine MUST move to the next candidate, or give up, only from `Attempting(n)`.
+From `Committed` and `Done` it MUST NOT change the backend for any event, including an
+upstream error, a timeout or a client disconnect.
+
+#### Scenario: Failure before commit
+
+- **WHEN** the machine is in `Attempting(0)`, the upstream resets before any content byte, and `b` then succeeds
+- **THEN** the next states are `Attempting(1)`, `Committed(b)`, `Done`
+
+#### Scenario: Failure after commit
+
+- **WHEN** the machine is in `Committed(a)` and the upstream resets mid-stream
+- **THEN** the state goes to `Done`, the backend stays `a` and no other candidate is contacted
+
+### Requirement: Commit on First Content Delta
+
+The machine SHALL commit on the first content delta or tool-call delta. A role-only
+frame and a keepalive frame MUST NOT commit. For a non-streaming response the machine
+SHALL commit on the first forwarded response body byte. An upstream error status
+received before commit is an attempt failure.
+
+#### Scenario: Role-only frame
+
+- **WHEN** the upstream sends a role-only frame and then a content delta
+- **THEN** the machine stays in `Attempting(n)` after the first frame and commits on the second
+
+#### Scenario: Keepalive then failure
+
+- **WHEN** the upstream sends a keepalive frame and then closes the connection
+- **THEN** no commit happened and the machine fails over
+
+#### Scenario: Tool-call delta
+
+- **WHEN** the first non-role delta carries a tool call
+- **THEN** the machine commits on that frame
+
+### Requirement: Committed Backend Never Changes
+
+Once `Committed(backend)`, every byte forwarded to the client SHALL originate from that
+backend until `Done`. The machine MUST NOT stitch output from two backends.
+
+#### Scenario: Single origin
+
+- **WHEN** a request committed to `a` completes
+- **THEN** all response bytes came from `a` and the trace records one committed backend
+
+### Requirement: Exhausted Candidates Yields a Terminal Error
+
+When the last candidate fails before commit and none remains, the request SHALL end in
+`Done` with a terminal error. The error SHALL be a distinct variant carrying each
+attempt's failure reason, and the client SHALL receive one error response. No response
+body byte MAY have been sent, because failover is impossible after commit.
+
+#### Scenario: All candidates fail
+
+- **WHEN** every candidate fails before commit
+- **THEN** the client gets an error response listing each backend tried and why it failed
+
+### Requirement: Attempt-Scoped Guards
+
+The retry budget, circuit breaker and attempt timeout SHALL be consulted only on entry
+to and during `Attempting(n)`. A candidate whose breaker is open, or whose attempt
+would exceed the budget, MUST be skipped with a recorded reason, and a skip MUST NOT
+count as an attempt. After commit the attempt timeout MUST NOT cut the stream.
+
+#### Scenario: Breaker open
+
+- **WHEN** the machine would enter `Attempting` for a backend whose breaker is open
+- **THEN** that backend is skipped with reason `circuit_open` and the next candidate is tried
+
+#### Scenario: Budget exhausted
+
+- **WHEN** the budget is spent and the last attempt failed before commit
+- **THEN** the machine goes to `Done` with the terminal error and reason `budget_exhausted`
+
+### Requirement: Errors After Commit Pass Through Unchanged
+
+An error observed after commit (an error frame, a truncated stream) SHALL reach the
+client as received. The shell MAY close the client connection when the upstream does.
+The error MUST be recorded on the trace.
+
+#### Scenario: Mid-stream error frame
+
+- **WHEN** the committed backend emits an SSE error frame
+- **THEN** the frame reaches the client unchanged and the trace records the failure
+
+### Requirement: HTTP Endpoint Surface
+
+The shell SHALL expose exactly two endpoints for this capability. Other paths MUST
+return `404` without contacting a backend. `/metrics` is not defined here.
+
+| Method | Path | Auth | Description |
+|--------|------|------|-------------|
+| POST | /v1/chat/completions | Required | OpenAI-compatible proxy, streaming and non-streaming |
+| GET | /healthz | Public | Process liveness; contacts no backend |
+
+#### Scenario: Unknown path
+
+- **WHEN** a client requests `/v1/models`
+- **THEN** the proxy responds `404`
+
+### Requirement: Error Handling Standards
+
+Errors MUST be wrapped with context at each layer boundary ("attempt on `a`: upstream closed before first content byte"). Sentinel error variants MUST exist for candidates exhausted, policy denied, budget exhausted, upstream error after commit and client cancelled. Errors MUST NOT be swallowed silently: each MUST be returned, recorded on the trace, or handled with a documented reason. Error reporting MUST use structured fields.
+
+#### Scenario: Wrapped attempt error
+
+- **WHEN** an upstream connection fails
+- **THEN** the error names the backend, the attempt index and the underlying I/O error
+
+### Requirement: Concurrency Safety
+
+Cancellation MUST propagate to every task started for a request, and no task MAY outlive its request. Shared mutable state (EWMA statistics, breakers, budgets) MUST sit behind a synchronization primitive or be owned by one task, and every rule for changing it MUST be a pure function in the core. Tests MUST drive the pure state machine directly; the project runs no race detector, so shell concurrency tests MUST cover cancellation explicitly.
+
+#### Scenario: Client disconnect before commit
+
+- **WHEN** the client closes the connection in `Attempting(0)`
+- **THEN** the attempt is cancelled, no further candidate is tried and the trace records `client_cancelled`
+
+## Security Requirements
+
+<!-- Governing: ADR-0018 (Security-by-Default), SPEC-0016 REQ "Mandatory Security Section in Web Specs" -->
+
+This is a single-user homelab proxy. The controls are sized for that: anyone who can
+reach the bind address has already crossed the network boundary.
+
+### Authentication
+
+All endpoints MUST require authentication by default. The proxy SHALL support one
+optional static bearer token, checked in the `Authorization: Bearer` header; a missing
+or wrong token MUST receive `401` before the body is read.
+
+| Endpoint | Auth | Justification |
+|----------|------|---------------|
+| POST /v1/chat/completions | Required when a token is configured; otherwise loopback-only | Spends local compute and reaches backends |
+| GET /healthz | Public | Liveness probe; returns only `ok`, contacts no backend |
+
+When no token is configured the proxy MUST refuse to start on a non-loopback bind
+address.
+
+#### Scenario: LAN bind without a token
+
+- **WHEN** the configuration binds `0.0.0.0` and sets no token
+- **THEN** startup fails with a configuration error
+
+### Rate Limiting
+
+There is no per-client rate limiting; the single user is the client. The proxy MUST
+enforce a global cap on in-flight proxied requests (`503` when exceeded) and the
+attempt timeout above.
+
+### Security Headers
+
+All HTTP responses MUST include:
+
+- `Content-Security-Policy`: `default-src 'none'`
+- `X-Frame-Options`: DENY
+- `X-Content-Type-Options`: nosniff
+- `Referrer-Policy`: no-referrer
+
+### Request Body Size Limits
+
+`/v1/chat/completions` MUST reject bodies over a configured limit with `413`, reading no more than the limit plus one byte and parsing nothing. Default: 8 MiB, large enough for long local-model contexts.
+
+### CSRF Protection
+
+The proxy sets no cookies and holds no browser credentials; the bearer token travels only in a header the browser does not attach on its own. There is no CSRF surface and no token mechanism.
+
+### Redirect Validation
+
+The proxy MUST NOT follow backend redirects. A `3xx` upstream status before commit is an attempt failure. Client requests are never redirected.
