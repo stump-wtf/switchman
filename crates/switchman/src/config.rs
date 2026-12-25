@@ -127,6 +127,64 @@ mod tests {
         assert_eq!(CONFIG_PATH_ENV, format!("{ENV_PREFIX}{CONFIG_PATH_KEY}"));
     }
 
+    /// Writes a config file that is unique to one test.
+    fn config_file(name: &str, text: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("switchman-{}-{name}", std::process::id()));
+        std::fs::write(&path, text).expect("temp file is writable");
+        path
+    }
+
+    #[test]
+    fn minimal_file_keeps_other_defaults() {
+        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let path = config_file("minimal.toml", "listen = \"0.0.0.0:9000\"\n");
+        let config = load(Some(&path));
+        std::fs::remove_file(&path).ok();
+        let config = config.expect("file resolves");
+        assert_eq!(config.listen, "0.0.0.0:9000");
+        assert_eq!(config.otel, Config::with_defaults().otel);
+    }
+
+    #[test]
+    fn environment_overrides_the_file_key_by_key() {
+        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let path = config_file(
+            "override.toml",
+            "listen = \"0.0.0.0:9000\"\n[otel]\nendpoint = \"http://file:4317\"\n",
+        );
+        // SAFETY: no other test touches the environment while the lock is held.
+        unsafe { std::env::set_var("SWITCHMAN_LISTEN", "127.0.0.1:1") };
+        let config = load(Some(&path));
+        // SAFETY: same lock, same guarantee.
+        unsafe { std::env::remove_var("SWITCHMAN_LISTEN") };
+        std::fs::remove_file(&path).ok();
+        let config = config.expect("file and env resolve");
+        assert_eq!(config.listen, "127.0.0.1:1");
+        assert_eq!(config.otel.endpoint, "http://file:4317");
+    }
+
+    #[test]
+    fn unknown_key_in_the_file_is_an_error() {
+        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let path = config_file("typo.toml", "listn = \"0.0.0.0:9000\"\n");
+        let result = load(Some(&path));
+        std::fs::remove_file(&path).ok();
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("listn") && err.contains("typo.toml"), "{err}");
+    }
+
+    #[test]
+    fn unknown_key_in_the_environment_is_an_error() {
+        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: no other test touches the environment while the lock is held.
+        unsafe { std::env::set_var("SWITCHMAN_LISTN", "0.0.0.0:9000") };
+        let result = load(None);
+        // SAFETY: same lock, same guarantee.
+        unsafe { std::env::remove_var("SWITCHMAN_LISTN") };
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("listn"), "{err}");
+    }
+
     #[test]
     fn explicit_missing_file_is_an_error() {
         let path = PathBuf::from("/nonexistent/switchman.toml");
