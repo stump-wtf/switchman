@@ -24,7 +24,7 @@ and how much of the failover story belongs to it.
   `Attempting(n)`, `Committed(backend)` and `Done`, and failover is legal only in
   `Attempting`.
 * Built-ins should cover the common homelab strategies without user code: static
-  priority, least-latency (EWMA), cost-aware, capability match.
+  priority, least-latency (EWMA), least-in-flight, cost-aware, capability match.
 * The decision core is pure, synchronous, and has no trait objects returning futures,
   so pluggability must work without async in the core.
 
@@ -43,8 +43,9 @@ compiled-in trait implementations", because it makes routing and failover two se
 testable concerns, and it needs no runtime loading machinery a single-binary homelab tool
 does not need.
 
-A router is a pure function from (request view, labels, a health/latency snapshot passed
-by value) to an ordered list of candidates. Each candidate names a backend and carries
+A router is a pure function from (request view, labels, a snapshot passed by value) to an
+ordered list of candidates. The snapshot holds each backend's health, latency and number
+of requests in flight. Each candidate names a backend and carries
 the reason it was chosen. The state machine (ADR-0002) then walks that list: it tries
 candidates in order, moving to the next one or giving up only while in `Attempting`, and
 commits on the first content byte.
@@ -66,6 +67,9 @@ Built-in routers:
 
 * static priority: order backends by a configured priority list
 * least-latency: order by exponential weighted moving average (EWMA) latency
+* least-in-flight: order by the number of requests switchman has open on each backend, so
+  concurrent requests spread out. It is the only built-in that balances load: the others
+  give requests that arrive together the same first candidate
 * cost-aware: order by token cost, using the cost data the protocol layer supplies
 * capability match: order backends that satisfy a required capability (for example, an
   MCP backend whose tool listing covers the requested tools)
@@ -82,8 +86,11 @@ compiled-in trait implementations are recommended first.
   every router.
 * Bad, because adding a new routing strategy requires rebuilding the binary; there is no
   runtime hot-swap.
-* Bad, because routers see only what the request view, labels and health snapshot carry;
+* Bad, because routers see only what the request view, labels and snapshot carry;
   a router that needs richer input forces those structures to grow.
+* Bad, because a pure router cannot reserve a backend. For least-in-flight the shell has to
+  take the snapshot, call the router and count the chosen backend as one step, or
+  simultaneous requests all read the same counts.
 
 ### Confirmation
 
@@ -96,8 +103,7 @@ invariant.
 
 ### A pure router returning an ordered candidate list, compiled-in trait implementations
 
-The router is a pure function over (request view, labels, health/latency snapshot by
-value). Built-ins are compiled in; the binary registers them as trait objects.
+The router is a pure function over (request view, labels, snapshot by value). Built-ins are compiled in; the binary registers them as trait objects.
 
 * Good, because purity keeps the router in the verified core (ADR-0001).
 * Good, because the ordered list composes naturally with the ADR-0002 state machine:
@@ -141,9 +147,9 @@ Routing rules expressed in a small language inside the TOML config.
 
 ```mermaid
 flowchart LR
-    RV[request view] --> R[router trait impl<br/>static priority / least-latency<br/>cost-aware / capability match]
+    RV[request view] --> R[router trait impl<br/>static priority / least-latency<br/>least-in-flight / cost-aware<br/>capability match]
     L[labels<br/>from classifiers] --> R
-    S[health/latency snapshot<br/>passed by value] --> R
+    S[health, latency and<br/>in-flight snapshot<br/>passed by value] --> R
     R -->|ordered candidates<br/>backend + reason| SM[failover state machine]
     SM -->|Routing| SM
     SM -->|"Attempting(n): try next candidate<br/>or give up"| SM
