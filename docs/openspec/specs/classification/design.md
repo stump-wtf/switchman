@@ -144,4 +144,4 @@ Greenfield; nothing to migrate.
 - Should the keyword classifier support word-boundary matching or per-role matching (user messages only)?
 - Should labels carry a confidence, and should policy be able to threshold on it?
 - What vocabulary must an embedding or local-model classifier emit from, and who declares it?
-- Is 500 ms the right default deadline for a local small model on modest hardware? Unmeasured.
+- 500 ms is the accepted default deadline, but it is unmeasured for a local small model on modest hardware. Revisit it when such a classifier exists: a classifier that times out yields no labels, and a policy that reads one of them without a guard refuses the request.
