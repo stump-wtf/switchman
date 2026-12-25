@@ -70,8 +70,13 @@ error response and no backend MAY be contacted. The error detail MUST be recorde
 
 #### Scenario: Type mismatch at run time
 
-- **WHEN** an expression compares a string label to an integer
+- **WHEN** an expression orders a string label against an integer (`labels.topic > 1`)
 - **THEN** the outcome is error, the request is refused and the detail is recorded on the trace
+
+#### Scenario: Equality across types is not an error
+
+- **WHEN** an expression tests a string label for equality with an integer (`labels.topic == 1`)
+- **THEN** the comparison is `false`, as CEL defines it, and evaluation continues
 
 ### Requirement: Evaluation Deadline
 

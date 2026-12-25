@@ -10,8 +10,16 @@ decision core (ADR-0001); the shell compiles the policy and owns the clock.
 
 Checked facts the design relies on: `cel-interpreter` 0.10.0 exposes
 `Program::compile(&str) -> Result<Program, ParseErrors>`, `Program::execute(&Context)`
-and `Program::references()`, which reports the variables a program uses. Its crate
-documentation page lists no evaluation cost limit, deadline or cancellation hook.
+and `Program::references()`, which reports the variables a program uses. It has no
+evaluation cost limit, deadline or cancellation hook. Measured on 0.10.0:
+
+- `Program::compile` panics on some malformed input (`a &&`, `1 +`) instead of
+  returning `ParseErrors`. The shell must catch the unwind to report a configuration
+  error.
+- `labels.key` on a missing key is an error, but `labels['key']` is null. An allow
+  expression `labels['risk'] != 'high'` is therefore `true` when `risk` is absent.
+- `has(labels.key)` and `'key' in labels` work. The optional form `labels[?'key']` does
+  not parse.
 
 ## Goals / Non-Goals
 
@@ -73,13 +81,15 @@ hook that exists. Declaring label keys turns a classifier typo into a startup er
 
 ### Absent label values
 
-**Choice**: a declared label that no classifier produced reads as an absent value;
-`labels.has(key)` and `labels[key]?` style optional access MUST be used by authors,
-and an unguarded read yields the `error` outcome.
+**Choice**: a declared label that no classifier produced reads as an absent value.
+Authors guard it with `has(labels.key)`, and an unguarded read yields the `error`
+outcome.
 
 **Rationale**: classifiers fail soft ([SPEC-0003](../classification/spec.md)), so
-absence is normal and policy must decide what it means. Which optional-access forms
-0.10 supports is an open question until verified in code.
+absence is normal and policy must decide what it means. On 0.10.0 only field access
+(`labels.key`) gives the `error` outcome. Index access gives null and can fail open, so
+with that version the startup check must reject index access on `labels`. The renamed
+crate `cel` 0.16.1 raises an error for both forms.
 
 ### Deadline is cooperative, measured by the shell
 
@@ -130,7 +140,7 @@ besides the adapter is the classifier layer.
 
 ## Risks / Trade-offs
 
-- **Cooperative deadline** → one expression can run past the deadline. Mitigation: CEL is non-Turing-complete, expressions are short and user-authored; the deadline still refuses the request.
+- **Cooperative deadline** → one expression can run past the deadline, by seconds if it nests list macros (three nested `all` over 200 elements took 2 s). Mitigation: expressions are short and user-authored; the deadline still refuses the request.
 - **Dynamic field access in CEL** → a typo inside `request` may surface at run time rather than startup. Mitigation: the shell checks field paths against the view definition; see Open Questions.
 - **Fail closed on a bug** → a broken policy takes the proxy down for requests rather than letting one through. Intended.
 - **Reason string returned to clients** → may disclose configuration. Accepted for a single-user proxy; the trace always carries it.
@@ -141,7 +151,8 @@ Greenfield; nothing to migrate.
 
 ## Open Questions
 
-- Does `cel-interpreter` 0.10 support optional (`?`) field access and `has()` on map and object values, and which forms should the spec require for absent labels?
+- Should switchman use `cel` 0.16.1, the renamed successor of `cel-interpreter`? It raises an error on a missing key in both access forms, returns a parse error where 0.10.0 panics, and has an interrupt handle that would allow a hard deadline. See the risks in [ADR-0004](../../../adrs/ADR-0004-cel-policy-over-labels-never-content.md).
+- Do policies rewrite the candidate list at all? ADR-0004 gives policy two inputs, `request` and `labels`, and evaluates it before routing. The rewrite operations need the candidate names in scope (`candidates.filter(...)`) and a list that already exists, so policy would have to run after routing. Either `candidates` becomes a third input for the `route` expression only, or the rewrite operations go.
 - Can field paths inside `request` be checked statically at startup, given dynamic resolution, or must the view be exposed as a map built from a fixed key list?
 - Is the cooperative deadline sufficient, or should evaluation move to a dedicated cancellable task in the shell at the cost of a core thread?
 - Default deadline value; the configuration specification owns the key, this one fixes only its existence.
