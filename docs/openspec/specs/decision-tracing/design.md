@@ -24,7 +24,7 @@ switchman's four pillars start with OpenTelemetry traces of every decision ([ADR
 
 ### Decision data flows as values, spans are built in the shell
 
-**Choice**: `switchman-core` returns decision structs (candidates with reasons, policy outcome, labels); the shell maps them onto spans and attributes.
+**Choice**: `switchman-core` returns decision structs (candidates with reasons, policy outcome) and the shell's classifiers return labels; the shell maps both onto spans and attributes.
 **Rationale**: The core has no I/O and no tokio, so it cannot open spans. Keeping the mapping in the shell keeps the core verifiable and lets the same core serve any telemetry backend.
 **Alternatives considered**:
 - Spans inside the core: rejected, the core must stay I/O-free for Verus.
@@ -48,7 +48,7 @@ switchman's four pillars start with OpenTelemetry traces of every decision ([ADR
 ### W3C trace context, propagated and recorded
 
 **Choice**: The global text-map propagator is the W3C trace context propagator. Every upstream attempt sends `traceparent` derived from the attempt span. When the backend exposes its trace id, it is recorded on the attempt span (`switchman.upstream.trace_id`).
-**Rationale**: vLLM and Ollama ecosystems already speak W3C trace context, so a user can hop from the router trace into the backend trace with no extra tooling. Recording the upstream id makes the hop discoverable from the router side.
+**Rationale**: vLLM honours an incoming `traceparent`, so a user can hop from the router trace into the backend trace with no extra tooling. Ollama does not emit traces today; there the attempt span is the end of the trace. Recording the upstream id makes the hop discoverable from the router side.
 **Alternatives considered**:
 - Baggage-only propagation: rejected, `traceparent` is the interop baseline.
 - Correlation via request ids in logs: rejected as a primary mechanism; logs complement, not replace, traces.
@@ -62,7 +62,7 @@ switchman's four pillars start with OpenTelemetry traces of every decision ([ADR
 
 ### Disabling tracing changes nothing but telemetry
 
-**Choice**: Tracing is controlled by configuration alone (an empty or absent `otel.endpoint` disables export; the exact key shape is fixed in [SPEC-0006](../configuration/spec.md)). When disabled, no spans are created or exported, and routing, policy and failover behave identically.
+**Choice**: Tracing is controlled by configuration alone (setting `otel.endpoint` to the empty string disables export; leaving it unset does not, because [SPEC-0006](../configuration/spec.md) gives it a default). When disabled, no spans are created or exported, and routing, policy and failover behave identically.
 **Rationale**: Users who do not run a collector should pay nothing, in latency or in behavior. Keeping the decision path identical means "tracing off" is never a second code path for correctness.
 
 ## Architecture
@@ -76,20 +76,20 @@ sequenceDiagram
 
     C->>S: POST /v1/chat/completions (traceparent received)
     S->>S: start request span
-    S->>K: classify(view)
-    K-->>S: labels
+    S->>S: run classifiers(content), labels
     S->>S: classification span (labels)
     S->>K: evaluate_policy(view, labels)
     K-->>S: allow/deny/error + reason
     S->>S: policy span (result, reason)
     S->>K: route(view, labels, snapshot)
     K-->>S: ordered candidates + reasons
-    S->>S: routing span (candidates, winner, rejections)
+    S->>S: routing span (candidates, rejections)
     loop each attempt until commit or exhaustion
         S->>S: attempt span n (backend, attempt number)
         Note over S: traceparent sent upstream
         S-->>C: stream frames (commit on first content byte)
     end
+    S->>S: record winner on request span
     S-->>C: response completes
     S-)O: batch export (background, failures logged)
 ```
@@ -105,7 +105,9 @@ The core call chain is synchronous and pure; span creation, attribute recording 
 
 ## Open Questions
 
-- The OpenTelemetry GenAI semantic conventions were not checked for coverage of switchman's decision attributes. Whether they cover the router-specific data (candidates, winner, rejection reasons, policy result, commit point), or whether `switchman.*` names should replace parts of the `gen_ai.*` set, is unresolved. The conventions moved to their own repository (https://github.com/open-telemetry/semantic-conventions-genai) and are in Development status; a coverage audit against the current registry is needed before implementation freezes the attribute names.
+- The OpenTelemetry GenAI semantic conventions were not checked for coverage of switchman's decision attributes. Whether they cover the router-specific data (candidates, winner, rejection reasons, policy result, commit point), or whether `switchman.*` names should replace parts of the `gen_ai.*` set, is unresolved. The conventions moved to their own repository (https://github.com/open-telemetry/semantic-conventions-genai) and are in Development status; a coverage audit against the current registry is needed before implementation freezes the attribute names. Every `gen_ai.*` name this specification uses was present in that registry on 2026-12-25; that says nothing about names it should use and does not.
 - Whether to opt into the GenAI content attributes (`gen_ai.input.messages`, `gen_ai.output.messages`) per deployment, given switchman's rule that attributes carry the request view and labels rather than message text.
 - Whether the request span should also carry `gen_ai.conversation.id` when a client supplies one, or whether that belongs to a future capability.
+- Is a client-supplied `traceparent` continued or replaced by a new root? The spec asks for one root span per request, which continuing a client trace would break. [SPEC-0001](../request-routing/spec.md) defers the question here.
+- Should export be on by default? `otel.endpoint` defaults to a local collector, so a user without one gets export failures in the log until they set it to the empty string.
 - Head sampling: rely entirely on the collector, or expose a sampler knob in `otel` config?

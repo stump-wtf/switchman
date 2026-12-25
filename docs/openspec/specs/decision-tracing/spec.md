@@ -8,9 +8,7 @@ implements: [ADR-0007]
 
 ## Graph Edges
 
-- **Implements:** [ADR-0007](../../../adrs/ADR-0007-trace-every-decision-with-opentelemetry.md) — trace every decision with OpenTelemetry (lands on branch `feat/adrs-extensibility-protocols`)
-
-Cross-PR targets resolve once the owning branches merge.
+- **Implements:** [ADR-0007](../../../adrs/ADR-0007-trace-every-decision-with-opentelemetry.md) — trace every decision with OpenTelemetry
 
 ## Overview
 
@@ -43,12 +41,17 @@ Each inbound request span MUST have child spans for the stages that ran, in this
 
 ### Requirement: Decision Attributes
 
-The decision MUST be recorded as span attributes: the ordered candidate list, the winner, the policy result, and the reason each loser was rejected. Concrete attribute names are listed in [Attribute Names](#attribute-names). Attributes MUST be set at span creation time when they are known, so sampling decisions can use them.
+The decision MUST be recorded as span attributes: the ordered candidate list, the winner, the policy result, and the reason each loser was rejected. The winner is the backend that committed ([ADR-0007](../../../adrs/ADR-0007-trace-every-decision-with-opentelemetry.md)), not the first candidate, so it is recorded on the request span once known and left out when no backend committed. Concrete attribute names are listed in [Attribute Names](#attribute-names). Attributes MUST be set at span creation time when they are known, so sampling decisions can use them.
 
 #### Scenario: Candidate list and rejection reasons
 
 - **WHEN** routing returns `[vllm-main, ollama-fallback]` and `ollama-fallback` loses because the backend exposes no tools while the request defines tools
-- **THEN** the routing span records the ordered candidate list, `vllm-main` as the winner, and a rejection reason for `ollama-fallback` naming the missing capability
+- **THEN** the routing span records the ordered candidate list and a rejection reason for `ollama-fallback` naming the missing capability, and the request span records `vllm-main` as the winner once it commits
+
+#### Scenario: Winner after a failover
+
+- **WHEN** routing returns `[vllm-main, ollama-fallback]`, `vllm-main` fails before commit and `ollama-fallback` commits
+- **THEN** the request span records `ollama-fallback` as the winner
 
 #### Scenario: Policy deny
 
@@ -57,7 +60,7 @@ The decision MUST be recorded as span attributes: the ordered candidate list, th
 
 ### Requirement: Upstream Trace Context Propagation
 
-switchman MUST propagate `traceparent` to the upstream backend on every attempt using the W3C trace context propagator, and MUST record the upstream's trace id on the attempt span when the backend exposes one. This lets a user jump from the router trace to the vLLM or Ollama trace for the same request.
+switchman MUST propagate `traceparent` to the upstream backend on every attempt using the W3C trace context propagator, and MUST record the upstream's trace id on the attempt span when the backend exposes one. This lets a user jump from the router trace to the backend's own trace for the same request, when the backend emits one (vLLM does; Ollama does not today).
 
 #### Scenario: Propagation to a vLLM backend
 
@@ -117,7 +120,7 @@ All concurrent operations MUST follow safe concurrency patterns:
 - Context propagation MUST be used for cancellation and timeout signaling across all concurrent boundaries (parent tasks, worker pools, background jobs)
 - Worker lifecycle MUST be explicitly managed: all workers MUST have clean startup and graceful shutdown sequences, including flushing the span exporter on shutdown
 - Race safety MUST be ensured: shared mutable state MUST be protected by appropriate synchronization primitives or eliminated via message passing
-- Concurrent tests MUST be run with race detection enabled in CI
+- Rules for changing shared state MUST be pure functions, tested directly; the project runs no race detector, so concurrency tests MUST cover cancellation explicitly (as in [SPEC-0001](../request-routing/spec.md))
 
 #### Scenario: Exporter flush on shutdown
 
@@ -141,6 +144,7 @@ All concurrent operations MUST follow safe concurrency patterns:
 | `switchman.prompt.tokens` | int | Estimated prompt tokens (exact counts live on the attempt span) |
 | `switchman.tool.names` | string[] | Tool names defined in the request |
 | `switchman.auth.identity` | string | Authenticated identity, when one is established |
+| `switchman.winner` | string | Backend that committed; absent when none did |
 | `switchman.policy.result` | string | `allow`, `deny` or `error` |
 
 **Classification span**
@@ -162,7 +166,6 @@ All concurrent operations MUST follow safe concurrency patterns:
 | Attribute | Type | Notes |
 |---|---|---|
 | `switchman.candidates` | string[] | Ordered candidate backend names |
-| `switchman.winner` | string | Backend chosen first |
 | `switchman.candidate.rejections` | any | Per-loser reasons, e.g. `[{"backend":"ollama-fallback","reason":"missing tool support"}]` |
 
 **Attempt span (one per attempt)**
