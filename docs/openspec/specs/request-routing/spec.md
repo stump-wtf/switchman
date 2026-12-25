@@ -104,15 +104,33 @@ upstream error, a timeout or a client disconnect.
 
 ### Requirement: Commit on First Content Delta
 
-The machine SHALL commit on the first content delta or tool-call delta. A role-only
-frame and a keepalive frame MUST NOT commit. For a non-streaming response the machine
-SHALL commit on the first forwarded response body byte. An upstream error status
-received before commit is an attempt failure.
+The machine SHALL commit on the first content delta or tool-call delta. A reasoning
+delta is a content delta. A role-only frame and a keepalive frame MUST NOT commit. For
+a non-streaming response the machine SHALL commit on the first response body byte. An
+upstream error status or error frame received before commit is an attempt failure.
+
+The shell MUST NOT send the client any byte before commit. It SHALL hold pre-commit
+frames, forward them in order at commit and discard them on failover (ADR-0002).
 
 #### Scenario: Role-only frame
 
 - **WHEN** the upstream sends a role-only frame and then a content delta
 - **THEN** the machine stays in `Attempting(n)` after the first frame and commits on the second
+
+#### Scenario: Role-only frame from an abandoned backend
+
+- **WHEN** `a` sends a role-only frame and resets, and `b` then sends a role-only frame and a content delta
+- **THEN** the client receives one role-only frame, the one from `b`
+
+#### Scenario: Reasoning delta
+
+- **WHEN** the first non-role delta carries reasoning text and no answer text
+- **THEN** the machine commits on that frame
+
+#### Scenario: Response without content
+
+- **WHEN** the upstream finishes the stream normally without any content or tool-call delta
+- **THEN** the request ends in `Done`, completed by that backend, and the held frames are forwarded
 
 #### Scenario: Keepalive then failure
 
@@ -208,8 +226,6 @@ Cancellation MUST propagate to every task started for a request, and no task MAY
 - **THEN** the attempt is cancelled, no further candidate is tried and the trace records `client_cancelled`
 
 ## Security Requirements
-
-<!-- Governing: ADR-0018 (Security-by-Default), SPEC-0016 REQ "Mandatory Security Section in Web Specs" -->
 
 This is a single-user homelab proxy. The controls are sized for that: anyone who can
 reach the bind address has already crossed the network boundary.

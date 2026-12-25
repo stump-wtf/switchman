@@ -65,15 +65,18 @@ respond with error, cancel.
 ### Frame meaning decides commit
 
 **Choice**: the shell classifies each SSE frame as keepalive, role-only, content
-delta, tool-call delta, usage or error. Only content and tool-call deltas commit.
-Non-committing frames are forwarded immediately.
+delta, tool-call delta, usage, error or end marker. Reasoning text is a content delta.
+Only content and tool-call deltas commit. Frames that arrive before commit are held,
+then forwarded in order at commit or discarded on failover.
 
 **Rationale**: OpenAI-compatible backends open with a role-only delta. Committing on
 the first byte would pin the request to a backend that then dies on a keepalive;
 committing on text only would delay commit for tool-call responses.
 
 **Alternatives considered**:
-- Buffering role-only frames until commit: rejected for latency; see Open Questions.
+- Forwarding role-only and keepalive frames immediately: rejected. It contradicts
+  ADR-0002, shows the client a frame from an abandoned backend, and sends a `200`
+  status that rules out an error response when every candidate fails.
 
 ### Guards are pure functions over a snapshot
 
@@ -140,7 +143,7 @@ body byte, and an error status before that is an attempt failure.
 ## Risks / Trade-offs
 
 - **Commit followed by upstream failure**: the client gets a truncated stream. Accepted per ADR-0002; the failure is traced and passed through.
-- **Role-only frame forwarded, then failover**: the client has seen a frame from an abandoned backend. Mitigation: it carries no content and the next attempt sends its own; see Open Questions.
+- **Silence before commit**: the client sees no bytes while a model loads or a long prompt is prefilled, so its idle timeout must allow for that. Accepted per ADR-0002.
 - **Stale EWMA snapshot**: a router may prefer a backend that just slowed down. Mitigation: the snapshot is refreshed per request and the attempt timeout bounds the cost.
 - **Loopback-only without a token**: LAN users must set a token. Accepted.
 
@@ -150,7 +153,9 @@ Greenfield; nothing to migrate.
 
 ## Open Questions
 
-- Should role-only frames be withheld until commit so a client never sees a frame from an abandoned backend? Current choice: forward immediately.
+- Should a router spread concurrent load? None of the four built-ins does: each is a pure function of a snapshot without an in-flight count, so requests that arrive together all get the same first candidate. Measured with 16 concurrent requests over four identical backends, static priority and least-latency each sent all 16 to the first backend (median time to first token 8.5 s and 9.1 s); ordering by requests in flight sent four to each (0.46 s). It needs an in-flight count in the health snapshot and a fifth router.
+- Where should least-latency place a backend without observations? At the median, as specified, it ties with the first backend observed and is never tried: three consecutive bursts all went to one backend of four. Placing unobserved backends first would fix that.
+- Is the retry budget per request or per candidate? This specification has one budget and a `budget_exhausted` reason; the core machine counts retries per candidate and ends in `Exhausted`. The core also has no event yet for a skipped candidate or a client disconnect.
 - Defaults for the attempt timeout, attempts per request and in-flight cap: the configuration specification ([SPEC-0006](../configuration/spec.md)) owns the keys; this specification fixes only that they exist.
 - What should a cost weight represent by default for local backends, which have no monetary price? The operator sets it today; the OpenTelemetry attempt traces may later suggest it.
 - Is a client-supplied `traceparent` trusted or always replaced? Belongs to [SPEC-0004](../decision-tracing/spec.md).
