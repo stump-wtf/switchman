@@ -22,8 +22,9 @@ to the upstream server's own trace.
 * A decision has distinct phases (classification, policy evaluation, upstream attempts)
   that happen at different times and can fail independently; a flat log line cannot show
   that structure.
-* Backends (vLLM, Ollama) can expose their own traces; a user debugging a slow response
-  wants to jump from the router's view to the backend's.
+* Some backends expose their own traces: vLLM exports OpenTelemetry and honours an
+  incoming `traceparent`, Ollama does neither today. Where there is a backend trace, a
+  user debugging a slow response wants to jump to it from the router's view.
 * Tracing must not change behavior: the decision core stays pure and synchronous, so it
   emits data the shell records, rather than owning exporters.
 
@@ -40,11 +41,12 @@ Chosen option: "OpenTelemetry traces with `traceparent` propagated upstream", be
 trace is the only option that shows the structure of a decision (phases, attempts,
 losers) and links the router to the upstream server in one view.
 
-Spans, one per request:
+Spans for each request:
 
 * `request`: the top-level span for the whole request lifecycle.
 * `classification`: the classifier run(s) that produced labels.
 * `policy`: CEL policy evaluation, including the deadline-bounded run.
+* `routing`: the router call that produced the ordered candidate list.
 * `attempt`: one try of one candidate, per attempt the state machine makes.
 
 Attributes recorded for a decision:
@@ -55,7 +57,7 @@ Attributes recorded for a decision:
 * why each loser lost: the reason attached to each candidate, and for failed attempts in
   `Attempting`, what ended them (backend error, circuit breaker, retry budget, timeout)
 * the upstream trace id: read from the upstream response and recorded on the attempt
-  span, so a user can jump from the router trace to vLLM or Ollama
+  span when there is one, so a user can jump from the router trace to the backend's
 
 Context propagation: the shell sends `traceparent` upstream on every attempt, per the
 W3C trace context carried in the request headers. If the upstream honors it, the backend
@@ -81,7 +83,7 @@ common case for a homelab tool) gets no traces, defeating the first pillar.
 
 ### Confirmation
 
-Confirmed by SPEC-0004 (decision-tracing). Tests assert that a request produces the four
+Confirmed by SPEC-0004 (decision-tracing). Tests assert that a request produces the five
 span kinds, that the decision attributes (candidates, winner, policy result, loser
 reasons) are present, and that `traceparent` is sent upstream on every attempt.
 
@@ -141,6 +143,7 @@ sequenceDiagram
     Note over S: span: request
     S->>S: span: classification (labels)
     S->>S: span: policy (allow/deny/error)
+    S->>S: span: routing (ordered candidates)
     loop per attempt in Attempting
         S->>B: request with traceparent
         Note over S: span: attempt (candidates,<br/>why each loser lost)
