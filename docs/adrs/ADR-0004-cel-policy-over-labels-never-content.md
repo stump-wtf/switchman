@@ -21,18 +21,18 @@ policy a content filter and every expression a privacy and cost risk.
 * Policy must not see message content; only the classifier layer does (ADR-0006).
 * A crash or timeout in policy must deny, never allow.
 * CEL is already known from Kubernetes and Envoy, and the stack is decided:
-  [`cel-interpreter`](https://crates.io/crates/cel-interpreter) 0.10.
+  the [`cel`](https://crates.io/crates/cel) crate, 0.16.1.
 
 ## Considered Options
 
-* CEL via `cel-interpreter`
+* CEL via `cel`
 * Rego
 * Cedar
 * A custom DSL
 
 ## Decision Outcome
 
-Chosen option: "CEL via `cel-interpreter`", because it is a bounded, familiar
+Chosen option: "CEL via `cel`", because it is a bounded, familiar
 expression language with a pure evaluation function that fits the decision core.
 
 ### What an expression sees
@@ -71,11 +71,11 @@ combined.
   the verified core.
 * Bad, because anything that depends on content needs a classifier first, even
   for a simple keyword rule.
-* Bad, because the deadline is enforced by switchman, around the call.
-  `cel-interpreter` 0.10 has no hook to interrupt an evaluation, so an expression
-  that is already running finishes before the deadline is noticed. Terminating is
-  not the same as cheap: three nested `all` macros over a 200-element list took
-  2 seconds on a laptop.
+* Bad, because terminating is not the same as cheap: three nested `all` macros over
+  a 200-element list ran for 3 seconds on a laptop. The shell therefore passes in an
+  interrupt handle that `cel` polls on every loop iteration; with a 10 ms deadline
+  the same expression stopped at 10 ms. The deadline stays cooperative: a single
+  function call outside a loop finishes before it is noticed.
 * Bad, because the interpreter is third-party code the Verus proofs do not cover;
   the core proves only how outcomes are handled, never that an expression is
   correct.
@@ -90,11 +90,10 @@ combined.
 
 ## Pros and Cons of the Options
 
-### CEL via `cel-interpreter`
+### CEL via `cel`
 
 [CEL](https://github.com/google/cel-spec) (Common Expression Language) is a
-non-Turing-complete expression language. `cel-interpreter` 0.10.0 is a pure Rust
-implementation.
+non-Turing-complete expression language. `cel` 0.16.1 is a pure Rust implementation.
 
 * Good, because known from Kubernetes (admission and validation rules) and
   Envoy.
@@ -136,12 +135,11 @@ Design a small language and write a parser for it.
   its safety story.
 * Bad, because nobody knows it in advance, unlike CEL.
 
-## Risks
+## Why `cel` and not `cel-interpreter`
 
-`cel-interpreter` stopped at 0.10.0 in July 2025. The same project now publishes
-the interpreter as [`cel`](https://crates.io/crates/cel), at 0.16.1 on 2026-12-25.
-The two were run side by side, and the differences matter to a policy that must
-fail closed:
+They are the same project: `cel-interpreter` stopped at 0.10.0 in July 2025 and `cel`
+continues it. The two were run side by side on 2026-12-25, and the differences matter
+to a policy that must fail closed:
 
 | Behaviour | `cel-interpreter` 0.10.0 | `cel` 0.16.1 |
 |---|---|---|
@@ -150,9 +148,11 @@ fail closed:
 | Compiling a malformed expression such as `a &&` | panics | returns a parse error |
 | Stopping a running evaluation | not possible | interrupt handle and iteration budget |
 
-This ADR decides for CEL, not for a crate version. Moving to `cel` before any
-policy code is written is recommended and is the maintainer's call. If 0.10 stays,
-SPEC-0002 has to reject index access on `labels` at startup.
+## Risks
+
+`cel` is not at 1.0 and had four breaking minor releases in 2026 (0.13 to 0.16). Pin the
+exact version, and keep the rows of the table above as tests so that an upgrade cannot
+bring back a policy that fails open.
 
 ## Architecture Diagram
 
