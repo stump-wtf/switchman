@@ -46,8 +46,16 @@ The request's upstream progress is one of four states:
 * `Done`: the response is finished or the request has failed.
 
 Failover (move to the next candidate, or give up) is legal only in `Attempting`.
-The circuit breaker, the retry budget and the per-attempt timeout are consulted
-only in `Attempting`.
+The retry budget, the circuit breaker and the per-attempt timeout can end or skip an
+attempt only in `Attempting`:
+
+* The retry budget is a number of retries per candidate. A failed attempt is repeated
+  on the same candidate while retries are left, then the next candidate starts with a
+  full budget, so a request makes at most candidates x (retries + 1) attempts.
+* A candidate whose breaker is open when its attempt would start is skipped.
+  Routers see the breaker earlier too, as availability in the health snapshot
+  (ADR-0005).
+* The timeout turns a silent attempt into a failed one.
 
 ### Invariant
 
@@ -136,9 +144,10 @@ Commit per tool call; between tool calls, retry the remainder.
 stateDiagram-v2
     [*] --> Routing
     Routing --> Attempting: candidates ordered, first candidate
-    Attempting --> Attempting: failure before content, next candidate (breaker, budget, timeout)
+    Attempting --> Attempting: failure or timeout before content, retry or next candidate
+    Attempting --> Attempting: breaker open, skip to next candidate
     Attempting --> Committed: first content or tool-call delta from backend
-    Attempting --> Done: candidates exhausted or budget spent
+    Attempting --> Done: last candidate out of retries or skipped
     Attempting --> Done: upstream finished without any content
     Committed --> Done: stream finished
     Committed --> Done: error passes through to client
