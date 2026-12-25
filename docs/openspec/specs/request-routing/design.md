@@ -12,7 +12,7 @@ synchronous decision core (ADR-0001); the async shell moves bytes and clocks.
 Constraints: the core cannot be interrupted mid-computation, so timeouts arrive as
 events; SSE is the core workload, so commit depends on what a frame means, not when it
 arrives; labels come from [SPEC-0003](../classification/spec.md) and policy
-([SPEC-0002](../policy-evaluation/spec.md)) may rewrite the candidate list.
+([SPEC-0002](../policy-evaluation/spec.md)) decides which backends a request may use.
 
 ## Goals / Non-Goals
 
@@ -21,7 +21,9 @@ arrives; labels come from [SPEC-0003](../classification/spec.md) and policy
 - One ordered candidate list per request, with reasons, from a pure router.
 - A four-state machine whose transitions are pure and testable without a runtime.
 - Commit exactly on the first content or tool-call delta.
-- Failover, retry budget, circuit breaker and attempt timeout confined to `Attempting`.
+- Eligibility decided once, before any router runs, so no router can offer a backend that
+  cannot serve the request.
+- Failover, retries and attempt timeout confined to `Attempting`.
 - Errors after commit reach the client unchanged.
 
 ### Non-Goals
@@ -37,21 +39,63 @@ arrives; labels come from [SPEC-0003](../classification/spec.md) and policy
 **Choice**: a router is a function from (request view, labels, health snapshot) to an
 owned list of candidates, each a backend identifier plus a reason string.
 
-**Rationale**: a finite, owned, ordered list is testable, serializable to a trace
-attribute and rewritable by policy.
+**Rationale**: a finite, owned, ordered list is testable and serializable to a trace
+attribute.
 
 **Alternatives considered**:
 - A future-returning trait: rejected, the core has no futures.
-- A single winner plus a fallback function: rejected, it hides the failover order from
-  policy and from the trace.
-- An iterator pulled by the state machine: rejected, policy must see the whole list.
+- A single winner plus a fallback function: rejected, it hides the failover order from the
+  trace.
+- An iterator pulled by the state machine: rejected, the trace records the whole list.
+
+### Eligibility is decided before any router runs
+
+**Choice**: one pure function in the core takes the configured backends, the ones policy
+permits, the request view and the snapshot, and returns the eligible backends plus a
+reason for each one left out. The router then gets a snapshot of the eligible ones only.
+
+**Rationale**: exactly one router runs per request. A capability check inside the
+capability match router would be missing from the other four, while
+[ADR-0008](../../../adrs/ADR-0008-speak-the-internals-of-chat-mcp-and-a2a.md) says a
+backend that lacks a required tool is never a candidate. The same holds for availability.
+Giving the router only eligible backends makes the rule structural.
+
+Policy has to come first for balancing to work. In a model of 32 simultaneous requests
+over four equal backends, with a policy that permits two of them, least-in-flight gave
+those two 16 requests each when policy ran before it. When policy edited the routed list
+afterwards the split was 24 and 8, because every request that had picked a forbidden
+backend moved to the same next one.
+
+**Alternatives considered**:
+- Policy edits the routed list: rejected, see the measurement above and
+  [SPEC-0002](../policy-evaluation/design.md).
+- Treating an unknown capability as missing: rejected. A plain model server has no tool
+  listing, so every request that defines a tool would lose it.
+- Letting each router check: rejected, five copies of the same rule.
+
+### Least-latency tries unobserved backends first
+
+**Choice**: a backend without a latency average goes to the front, in static priority
+order. Only a committed attempt sets or updates the average.
+
+**Rationale**: every backend has to be tried once before latencies can be compared. In a
+model of seven bursts over four backends, placing unobserved ones at the median sent all
+seven to the first backend, although it was the slowest: with one observation the median
+is that observation, so all four tie, and the tie goes to the first backend again. Placing
+them first tried each backend once and then stayed on the fastest.
+
+**Alternatives considered**:
+- Placing them at the median: rejected, see above.
+- Placing them last: rejected, they would only be tried after a failure.
+- Trying one at random: rejected, a router is a pure function.
 
 ### Least-in-flight reserves in the same step as the snapshot
 
 **Choice**: the shell keeps one in-flight count per backend. With the least-in-flight
-router it takes a short lock, copies the counts, calls the router, adds one to the first
-candidate and releases the lock. Policy runs afterwards. A guard value holds the
-reservation and gives it back when dropped, so cancellation releases it too.
+router it takes a short lock, copies the counts, finds the eligible backends, calls the
+router, adds one to the first candidate and releases the lock. Policy has already run. A
+guard value holds the reservation and gives it back when dropped, so cancellation
+releases it too.
 
 **Rationale**: the router is pure, so it cannot reserve. If the count only rises when the
 attempt starts, every request routed in between reads the old value. Measured with 32
@@ -66,26 +110,40 @@ one (median time to first token 8.5 s and 9.1 s); least-in-flight sent four to e
 
 **Alternatives considered**:
 - Counting when the attempt starts: rejected, see the measurement above.
-- Holding the lock through policy evaluation: rejected, one slow policy would stall every
-  request.
 - Asking the backend for its queue length: rejected for now; it needs a poller per server
   type, and the answer is stale by the time it is used.
 
 ### State machine is an enum and a pure step function
 
-**Choice**: states `Routing`, `Attempting(n)`, `Committed(backend)`, `Done`. The core
-maps (state, event, guard snapshot) to (state, effect). Events: candidates ready,
-frame, attempt failed, timeout, client cancelled, completed. Effects: connect, forward,
-respond with error, cancel.
+**Choice**: states `Routing`, `Attempting(n)`, `Committed(backend)`, `Done`, and two
+functions in the core. `start` takes the candidates and the retries per candidate and
+returns the first state. `step` takes those plus a state and an event and returns the next
+state, or nothing when the state does not accept the event. The remaining retries are part
+of `Attempting`. The events are:
+
+| Event | Meaning | In the core |
+|---|---|---|
+| `UpstreamError` | The attempt failed: connection, timeout, error status or error frame. After commit, the stream broke | Yes |
+| `FirstContent` | The first content or tool-call delta arrived | Yes |
+| `Completed` | The upstream finished the response | Yes |
+| `Skipped` | The breaker was open when the attempt would have started | Not yet |
+
+The shell acts on the state it lands in: `Attempting(n)` connects to candidate `n`,
+`Committed` releases the held frames, `Done` ends the request. Role-only and keepalive
+frames never reach the machine.
 
 **Rationale**: the committed-backend invariant becomes structural: no arm for a
-`Committed` state yields connect. Verus can check the pure step function.
+`Committed` state leads back to an attempt. The proofs in `switchman-core` cover whole
+event sequences, not single steps.
 
 **Alternatives considered**:
 - An async loop in the shell with the states as variables: rejected, the invariant
   would rest on discipline.
 - Typestate on the stream type: rejected as the primary mechanism; the shell would
-  carry two stream types and the policy rewrite point gets awkward.
+  carry two stream types.
+- An event for a client disconnect: rejected. The machine has nothing to decide once the
+  client is gone, and a machine that is no longer driven cannot start an attempt.
+- Returning an effect beside the state: rejected, it would repeat what the state says.
 
 ### Frame meaning decides commit
 
@@ -103,11 +161,25 @@ committing on text only would delay commit for tool-call responses.
   ADR-0002, shows the client a frame from an abandoned backend, and sends a `200`
   status that rules out an error response when every candidate fails.
 
-### Guards are pure functions over a snapshot
+### Retries are counted per candidate
 
-**Choice**: breaker state, remaining budget and the attempt timeout are read into a
-snapshot. The step function consults it only while attempting. Recordings that feed
-the breaker and EWMA are returned as effects.
+**Choice**: one setting, retries per candidate. The machine carries the count and resets it
+when it moves on.
+
+**Rationale**: this is what the core does, and the proofs bound the attempts of a whole
+request by candidates × (retries + 1). A bound per request follows from it, so a second
+budget would add a setting and an outcome without limiting anything new.
+
+**Alternatives considered**:
+- One budget per request: rejected. A first candidate that keeps failing would spend the
+  attempts the healthy ones need.
+
+### The shell reports guards as events
+
+**Choice**: the shell owns the breakers and the clock. It reads the breaker before each
+attempt and reports an open one as `Skipped`; it reports a timeout as `UpstreamError`. It
+updates breakers and the latency average from the states it lands in, through pure rules in
+the core.
 
 **Rationale**: the shell owns shared state and the clock; the core owns the rules. No
 lock is held while deciding, except the short one that least-in-flight needs to route and
@@ -115,7 +187,7 @@ reserve in one step.
 
 ### Terminal error is a sentinel variant
 
-**Choice**: `CandidatesExhausted { attempts }`, beside `BudgetExhausted`,
+**Choice**: `CandidatesExhausted { attempts }`, beside `NoEligibleBackend { reasons }`,
 `PolicyDenied`, `UpstreamAfterCommit` and `ClientCancelled`.
 
 **Rationale**: clients and traces must tell "nobody answered" from "policy said no",
@@ -130,37 +202,37 @@ and the failover record is what [SPEC-0004](../decision-tracing/spec.md) exports
 sequenceDiagram
     participant C as Client
     participant S as Shell (axum)
-    participant M as Core state machine
     participant P as Policy (SPEC-0002)
+    participant M as Core routing and state machine
     participant B1 as Backend a
     participant B2 as Backend b
 
     C->>S: POST /v1/chat/completions
     S->>S: auth, body limit, request view, classify
-    S->>M: candidates = router(view, labels, health)
-    M-->>S: hand list to policy
-    S->>P: evaluate(view, labels, candidates)
-    P-->>S: allow + final candidates
-    S->>M: final candidates
-    M-->>S: Routing -> Attempting(0), connect a
+    S->>P: evaluate(view, labels)
+    P-->>S: allow + permitted backends
+    S->>M: route(view, labels, permitted, snapshot)
+    M-->>S: eligible backends in order: a, b
+    S->>M: start(candidates, retries = 0)
+    M-->>S: Attempting(0)
     S->>B1: request
-    B1-->>S: role-only frame, then reset
-    S->>M: frame(role-only), attempt failed
-    M-->>S: Attempting(1), connect b
+    B1-->>S: role-only frame (held), then reset
+    S->>M: step(UpstreamError)
+    M-->>S: Attempting(1)
+    S->>S: discard frames held from a
     S->>B2: request
     B2-->>S: content delta
-    S->>M: frame(content)
-    M-->>S: Committed(b), forward
+    S->>M: step(FirstContent)
+    M-->>S: Committed(b)
     S->>C: frames until Done
 ```
 
 1. **Shell, before routing**: authentication, body limit, parse into the content-free
    request view, run classifiers.
-2. **Router** (core, pure): ordered candidates with reasons.
-3. **Policy**: allow, deny or rewrite the list.
-4. **State machine** (core, pure): walk the list, consulting guards only while
-   attempting.
-5. **Shell, upstream**: connect, classify frames, forward, apply guard recordings.
+2. **Policy** (core, pure): allow or deny, and the backends the request may use.
+3. **Routing** (core, pure): find the eligible backends, then let the router order them.
+4. **State machine** (core, pure): walk the list.
+5. **Shell, upstream**: check the breaker, connect, classify frames, forward, record the outcome.
    After commit it is a byte pipe that still parses frames, for tracing only.
 
 Non-streaming responses take the same path: nothing is forwarded until the first
@@ -172,7 +244,10 @@ body byte, and an error status before that is an attempt failure.
 - **Silence before commit**: the client sees no bytes while a model loads or a long prompt is prefilled, so its idle timeout must allow for that. Accepted per ADR-0002.
 - **Stale EWMA snapshot**: a router may prefer a backend that just slowed down. Mitigation: the snapshot is refreshed per request and the attempt timeout bounds the cost.
 - **In-flight counts see only this proxy**: requests that reach a backend by another path are not counted, so a backend shared with other clients looks idler than it is. Accepted.
-- **A backend that fails fast looks idle**: its count stays near zero, so least-in-flight tries it first every time. In a test with one such backend and no circuit breaker, every request needed a failover. Mitigation: the router omits backends whose breaker is open.
+- **A backend that fails fast looks idle, and unobserved**: its count stays near zero and it never gets a latency average, so least-in-flight and least-latency both try it first every time. In a test with one such backend and no circuit breaker, every request needed a failover. Mitigation: a backend whose breaker is open is not eligible.
+- **Least-latency does not revisit a slow backend**: an average moves only when the backend is used, so one slow first answer (a model load) can keep it last until the others slow down. Accepted; least-in-flight does not have this problem.
+- **The token estimate is rough**: a request close to a backend's context length can be left out although it would fit. Accepted; the trace shows `context_length` as the reason.
+- **The core has no `Skipped` event yet**: the breaker check before each attempt needs it. It has to be added with proofs that a skip starts no attempt and never leaves `Committed`, before the shell is written.
 - **Loopback-only without a token**: LAN users must set a token. Accepted.
 
 ## Migration Plan
@@ -181,9 +256,7 @@ Greenfield; nothing to migrate.
 
 ## Open Questions
 
-- Can least-in-flight and capability match be combined? Exactly one router runs per request, so least-in-flight may put a backend first that does not serve the requested tools, while [ADR-0008](../../../adrs/ADR-0008-speak-the-internals-of-chat-mcp-and-a2a.md) says such a backend is never a candidate. Filtering by capability before any router runs would settle both.
-- Where should least-latency place a backend without observations? At the median, as specified, it ties with the first backend observed and is never tried: three consecutive bursts all went to one backend of four. Placing unobserved backends first would fix that.
-- Is the retry budget per request or per candidate? This specification has one budget and a `budget_exhausted` reason; the core machine counts retries per candidate and ends in `Exhausted`. The core also has no event yet for a skipped candidate or a client disconnect.
-- Defaults for the attempt timeout, attempts per request and in-flight cap: the configuration specification ([SPEC-0006](../configuration/spec.md)) owns the keys; this specification fixes only that they exist.
+- Which tools should eligibility compare? `tools` in a chat request names functions the client runs, while an MCP listing names tools the backend's server runs. As [ADR-0008](../../../adrs/ADR-0008-speak-the-internals-of-chat-mcp-and-a2a.md) and this specification stand, a coding agent that sends its own tools is refused by every backend that has a listing. Backends without a listing are not affected.
+- Defaults for the attempt timeout, retries per candidate and in-flight cap: the configuration specification ([SPEC-0006](../configuration/spec.md)) owns the keys; this specification fixes only that they exist.
 - What should a cost weight represent by default for local backends, which have no monetary price? The operator sets it today; the OpenTelemetry attempt traces may later suggest it.
 - Is a client-supplied `traceparent` trusted or always replaced? Belongs to [SPEC-0004](../decision-tracing/spec.md).
