@@ -9,7 +9,7 @@ switchman proxies OpenAI-compatible traffic to local model servers (vLLM, Ollama
 ### Goals
 
 - Parse `/v1/chat/completions` into a request view: model, stream flag, message roles and count, tool definitions, prompt token estimate.
-- Classify SSE frames (content deltas, tool-call deltas, role-only, keepalive, usage) precisely enough to drive the commit point.
+- Classify SSE frames (content deltas, tool-call deltas, role-only, keepalive, usage, error, end marker) precisely enough to drive the commit point.
 - Record exact backend-reported token usage when present.
 - Harvest MCP tool listings and A2A agent-card skills as routing capability constraints.
 - Forward unknown request fields unchanged so backend-specific knobs keep working.
@@ -30,9 +30,9 @@ switchman proxies OpenAI-compatible traffic to local model servers (vLLM, Ollama
 - Code generation from an OpenAPI spec: rejected, adds a build step for a small surface.
 - Fully typed with strict unknown-field rejection: rejected, breaks forward compatibility with backends that add fields.
 
-### Five SSE frame kinds, commit on content deltas only
+### Seven SSE frame kinds, commit on content deltas only
 
-**Choice**: Classify every SSE frame as content delta, tool-call delta, role-only frame, keepalive frame or usage chunk. Content and tool-call deltas commit the attempt; role-only and keepalive frames pass through without committing.
+**Choice**: Classify every SSE frame as content delta, tool-call delta, role-only frame, keepalive frame, usage chunk, error frame or end marker. Content and tool-call deltas commit the attempt; the other kinds do not, and frames that arrive before commit are held rather than sent to the client. Reasoning text counts as content: reasoning models send it first, and both a Qwen and a Mistral model were observed doing so.
 **Rationale**: This mirrors the failover invariant directly: failover is legal only before the first content byte, and role-only or keepalive frames are not content. Keeping the classification in one place makes the commit point testable as a pure function.
 **Alternatives considered**:
 - Commit on the first frame of any kind: rejected, role-only frames arrive before content on most backends and would commit too early.
@@ -79,9 +79,9 @@ The chat adapter turns bytes into a request view; the SSE parser turns backend f
 ## Risks / Trade-offs
 
 - **SSE dialects differ across backends** → The parser classifies by frame shape (delta content, tool calls, comments, usage object), not by backend; each backend's dialect is exercised in tests against the real server where feasible.
-- **`a2a-lf` (0.4.x) and `a2a-client-lf` (0.3.x) are on different minors** → Check they agree before relying on them together; pin versions and add a compatibility test.
+- **`a2a-lf` (0.4.x) and `a2a-client-lf` (0.3.x) are on different minors** → They share core types today, since the client depends on `a2a-lf ^0.4.4`. Upgrade them together so a new `a2a-lf` minor does not split the types.
 - **Stale capability caches** → Listings are cached per backend with a refresh path; a failed refresh keeps the last known listing and records the failure, so routing sees staleness explicitly.
-- **Large bodies (base64 attachments)** → The 16 MiB default bound plus streaming parse; memory is bounded per request.
+- **Large bodies (base64 attachments)** → The 8 MiB default bound plus streaming parse; memory is bounded per request.
 
 ## Open Questions
 

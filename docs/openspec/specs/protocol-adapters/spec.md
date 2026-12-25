@@ -9,10 +9,8 @@ requires: [SPEC-0001]
 
 ## Graph Edges
 
-- **Implements:** [ADR-0008](../../../adrs/ADR-0008-speak-the-internals-of-chat-mcp-and-a2a.md) — speak the internals of /v1/chat, MCP and A2A (lands on branch `feat/adrs-extensibility-protocols`)
-- **Requires:** [SPEC-0001](../request-routing/spec.md) — request-routing, which consumes the parsed request view and capability constraints (lands on branch `feat/specs-routing-policy-classification`)
-
-Cross-PR targets resolve once the owning branches merge.
+- **Implements:** [ADR-0008](../../../adrs/ADR-0008-speak-the-internals-of-chat-mcp-and-a2a.md) — speak the internals of /v1/chat, MCP and A2A
+- **Requires:** [SPEC-0001](../request-routing/spec.md) — request-routing, which consumes the parsed request view and capability constraints
 
 ## Overview
 
@@ -36,11 +34,21 @@ The `/v1/chat/completions` adapter MUST parse the request body into a request vi
 
 ### Requirement: SSE Response Parsing
 
-The SSE response parser MUST recognise five frame kinds and classify each frame as exactly one of them: content deltas (a delta carrying text or reasoning content), tool-call deltas (a delta carrying tool calls or tool-call argument fragments), role-only frames (a frame whose delta carries only a role or other metadata, with no content), keepalive frames (SSE comment lines or empty-data frames used to hold the connection open), and usage chunks (a frame carrying a `usage` object). A frame is a content frame, and therefore commits the attempt per [ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-first-content-byte.md), when it carries a content delta or a tool-call delta; role-only and keepalive frames MUST NOT commit.
+The SSE response parser MUST classify each frame as exactly one of seven kinds:
+
+- **content delta**: a delta carrying non-empty text (`content`) or reasoning text (`reasoning_content` or `reasoning`)
+- **tool-call delta**: a delta carrying tool calls or tool-call argument fragments
+- **role-only frame**: a delta carrying only a role, an empty string or other metadata such as `finish_reason`
+- **keepalive frame**: an SSE comment line or empty-data frame used to hold the connection open
+- **usage chunk**: a frame carrying a `usage` object and no delta
+- **error frame**: a frame carrying an `error` object, or one that does not parse
+- **end marker**: `data: [DONE]`
+
+A frame that carries both a delta and `usage` is classified by its delta, and its usage is still recorded. A content delta or a tool-call delta commits the attempt per [ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-first-content-byte.md); no other kind does. Before commit an error frame is an attempt failure; after commit it passes through unchanged.
 
 #### Scenario: Role-only frame does not commit
 
-- **WHEN** the first frame from a backend is a role-only frame (`delta` with `role: "assistant"` and no content)
+- **WHEN** the first frame from a backend is a role-only frame (`delta` with `role: "assistant"` and an absent or empty `content`)
 - **THEN** the frame is classified as role-only and the attempt stays in the `Attempting` state
 
 #### Scenario: Content delta commits
@@ -51,7 +59,17 @@ The SSE response parser MUST recognise five frame kinds and classify each frame 
 #### Scenario: Keepalive frame
 
 - **WHEN** a frame arrives as an SSE comment line (for example `: keepalive`)
-- **THEN** the frame is classified as a keepalive frame, passed through to the client, and does not commit
+- **THEN** the frame is classified as a keepalive frame and does not commit; it reaches the client only if the attempt has committed or later commits
+
+#### Scenario: Reasoning delta commits
+
+- **WHEN** the first non-role frame carries `reasoning_content` and no `content`
+- **THEN** the frame is classified as a content delta and the attempt commits to its backend
+
+#### Scenario: Error frame before content
+
+- **WHEN** a backend answers `200`, sends a role-only frame and then a frame carrying an `error` object
+- **THEN** the attempt fails, nothing has reached the client, and the state machine moves on
 
 ### Requirement: Usage Recorded Exactly When Present
 
@@ -83,7 +101,7 @@ The MCP adapter MUST list a backend's tools using `rmcp` in the client role (`rm
 
 ### Requirement: A2A Agent Card Skills as Capability Constraint
 
-The A2A adapter MUST read an agent's card using the `a2a-lf` core types (0.4.x; the client crate `a2a-client-lf` is on 0.3.x, and the two must be checked to agree before being relied on together) and MUST expose the card's declared skills as a capability constraint in the same shape as MCP tool listings, so the capability-match router can treat both uniformly.
+The A2A adapter MUST read an agent's card using the `a2a-lf` core types (0.4.x; the client crate `a2a-client-lf` is on 0.3.x and depends on the same `a2a-lf` 0.4.x types) and MUST expose the card's declared skills as a capability constraint in the same shape as MCP tool listings, so the capability-match router can treat both uniformly.
 
 #### Scenario: Agent card parsed
 
@@ -134,7 +152,7 @@ All concurrent operations MUST follow safe concurrency patterns:
 - Context propagation MUST be used for cancellation and timeout signaling across all concurrent boundaries (parent tasks, worker pools, background jobs), including the MCP tool-listing timeout
 - Worker lifecycle MUST be explicitly managed: background listing and cache-refresh tasks MUST have clean startup and graceful shutdown sequences
 - Race safety MUST be ensured: shared mutable state (per-backend capability caches) MUST be protected by appropriate synchronization primitives or eliminated via message passing
-- Concurrent tests MUST be run with race detection enabled in CI
+- Rules for changing shared state MUST be pure functions, tested directly; the project runs no race detector, so concurrency tests MUST cover cancellation explicitly (as in [SPEC-0001](../request-routing/spec.md))
 
 #### Scenario: Cancellation during listing
 
@@ -143,39 +161,39 @@ All concurrent operations MUST follow safe concurrency patterns:
 
 ## Security Requirements
 
-switchman is a loopback-or-LAN homelab proxy: it listens on `127.0.0.1:8080` by default and is meant to sit behind the user's own network edge, not the public internet. The posture below is honest for that deployment: token auth is optional but enforced when configured, and the defaults assume a trusted LAN.
+switchman is a loopback-or-LAN homelab proxy: it listens on `127.0.0.1:8080` by default and is meant to sit behind the user's own network edge, not the public internet. The HTTP surface and its controls are specified in [SPEC-0001](../request-routing/spec.md); this section restates them for the adapters and MUST NOT differ.
 
 ### Endpoints
 
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
-| POST | /v1/chat/completions | Required | Chat completions proxy. Auth is required whenever a token is configured; when no token is configured (pure loopback homelab), the endpoint is open on the listener |
+| POST | /v1/chat/completions | Required | Chat completions proxy. Auth is required whenever a token is configured; without a token the proxy only starts on a loopback address, where the endpoint is open |
 | GET | /healthz | Public | Health check: required for load balancer and uptime probes, which cannot hold tokens; exposes only liveness, no configuration or content |
 
 ### Authentication
 
-When a token is configured, every request to `/v1/chat/completions` MUST present it (for example `Authorization: Bearer <token>`); a missing or wrong token MUST be rejected before routing. When no token is configured, the endpoint relies on network placement: the default listener is loopback-only, and exposing the listener beyond loopback without a token is the operator's explicit choice. The authenticated identity, when one is established, feeds the request view (`switchman.auth.identity`).
+When a token is configured, every request to `/v1/chat/completions` MUST present it (for example `Authorization: Bearer <token>`); a missing or wrong token MUST be rejected before routing. When no token is configured, the proxy MUST refuse to start on a non-loopback address, so the open endpoint is reachable from the host alone. The authenticated identity, when one is established, feeds the request view (`switchman.auth.identity`).
 
 ### Rate Limiting
 
-No per-client rate limiting in this capability. Justification: a homelab proxy serves a known small set of clients on a trusted LAN, and the request body size limit below is the only bound switchman enforces today. Rate limiting is a candidate for a future capability; until then, operators needing it should put the router behind their existing edge proxy.
+No per-client rate limiting in this capability. Justification: a homelab proxy serves a known small set of clients on a trusted LAN. The global cap on in-flight requests (`503` when exceeded) and the attempt timeout from SPEC-0001 bound the load, with the body size limit below. Operators who need per-client limits should put the router behind their existing edge proxy.
 
 ### Security Headers
 
 All HTTP responses MUST include the following security headers:
 
-- `Content-Security-Policy`: switchman serves no HTML; the header is set to `default-src 'none'; frame-ancestors 'none'` so a browser rendering an error page inline cannot embed it
-- `X-Frame-Options`: `DENY` (same justification: no framed UI is served, and DENY costs nothing)
+- `Content-Security-Policy`: `default-src 'none'`, because switchman serves no HTML
+- `X-Frame-Options`: `DENY`
 - `X-Content-Type-Options`: `nosniff`
-- `Referrer-Policy`: `strict-origin-when-cross-origin`
+- `Referrer-Policy`: `no-referrer`
 
 ### Request Body Size Limits
 
-All endpoints that accept request bodies MUST enforce size limits. Default limit: 16 MiB, because chat bodies embed full conversation history and base64 attachments are plausible in a homelab; the limit is configurable. Bodies over the limit are rejected with 413 before parsing, bounding memory allocation per request.
+All endpoints that accept request bodies MUST enforce size limits. Default limit: 8 MiB, set by SPEC-0001; the limit is configurable, and base64 attachments may need a higher one. Bodies over the limit are rejected with 413 before parsing, bounding memory allocation per request.
 
 ### CSRF Protection
 
-State-changing endpoints (POST `/v1/chat/completions`) use token auth in a header, not cookies, so the classic cookie-based CSRF vector does not apply: a cross-site form post cannot attach an `Authorization` header, and switchman sets no session cookies. When no token is configured, CSRF protection is delegated to network placement (loopback/LAN); this is an accepted trade-off for the homelab posture and is revisited if switchman grows cookie-based auth.
+State-changing endpoints (POST `/v1/chat/completions`) use token auth in a header, not cookies, so the classic cookie-based CSRF vector does not apply: a cross-site form post cannot attach an `Authorization` header, and switchman sets no session cookies. When no token is configured, CSRF protection is delegated to network placement (loopback only); this is an accepted trade-off for the homelab posture and is revisited if switchman grows cookie-based auth.
 
 ### Redirect Validation
 
