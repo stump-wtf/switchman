@@ -50,13 +50,14 @@ state or decide to fail over, retry or commit. Equal inputs SHALL produce an equ
 
 ### Requirement: Built-in Routers
 
-The binary SHALL ship three built-in routers, exactly one of which is used per request:
+The binary SHALL ship four built-in routers, exactly one of which is used per request:
 
 - **static priority**: candidates in configured order, omitting backends the snapshot reports unavailable.
 - **least-latency (EWMA)**: candidates in ascending order of the exponentially weighted moving average of latency held in the snapshot; a backend without observations MUST be placed at the median.
 - **capability match**: only backends that serve the requested tools and context length; ties resolved in static priority order.
+- **cost-aware**: candidates in ascending order of the cost weight configured for each backend; ties resolved in static priority order. The weight is whatever the operator assigns it to mean, such as VRAM occupied or tokens per second.
 
-When no router is named, static priority SHALL be used. A cost-aware router is out of scope.
+When no router is named, static priority SHALL be used.
 
 #### Scenario: Least-latency reorders
 
@@ -67,6 +68,11 @@ When no router is named, static priority SHALL be used. A cost-aware router is o
 
 - **WHEN** the request names a tool that `a` does not serve and `b` does
 - **THEN** the result contains `b` and not `a`
+
+#### Scenario: Cost-aware orders by weight
+
+- **WHEN** `a` has cost weight 3 and `b` cost weight 1
+- **THEN** the cost-aware router returns `[b, a]` with reasons citing the weights
 
 ### Requirement: Routing States
 

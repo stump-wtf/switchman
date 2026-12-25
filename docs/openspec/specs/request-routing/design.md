@@ -27,7 +27,7 @@ arrives; labels come from [SPEC-0003](../classification/spec.md) and policy
 ### Non-Goals
 
 - Mid-stream failover, prefix continuation, response stitching (rejected in ADR-0002).
-- A cost-aware router.
+- Inferring a backend's cost weight automatically; the operator sets it.
 - Per-client rate limiting, multi-user authentication.
 
 ## Decisions
@@ -152,5 +152,5 @@ Greenfield; nothing to migrate.
 
 - Should role-only frames be withheld until commit so a client never sees a frame from an abandoned backend? Current choice: forward immediately.
 - Defaults for the attempt timeout, attempts per request and in-flight cap: the configuration specification ([SPEC-0006](../configuration/spec.md)) owns the keys; this specification fixes only that they exist.
-- Should a cost-aware router exist, and on what signal, when local backends have no monetary price?
+- What should a cost weight represent by default for local backends, which have no monetary price? The operator sets it today; the OpenTelemetry attempt traces may later suggest it.
 - Is a client-supplied `traceparent` trusted or always replaced? Belongs to [SPEC-0004](../decision-tracing/spec.md).
