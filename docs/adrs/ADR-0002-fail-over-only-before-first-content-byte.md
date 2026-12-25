@@ -59,11 +59,16 @@ starts no new attempt and selects no new candidate.
 
 ### First content byte
 
-Commit happens on the first **content delta or tool-call delta** forwarded, not
-on the first SSE frame. Role-only frames and keepalive frames are forwarded or
-swallowed without committing. Bytes that are forwarded before commit are held
-back until the decision is known, so the client never receives a role frame from
-a backend that is then abandoned.
+Commit happens on the first **content delta or tool-call delta**, not on the
+first SSE frame. A reasoning delta (`reasoning_content` or `reasoning`) is a
+content delta: reasoning models send it before any answer text, and a client that
+has seen one backend's reasoning must not get another backend's answer. Role-only
+frames and keepalive frames do not commit.
+
+Nothing reaches the client before commit. Pre-commit frames are held, released in
+order at commit and discarded on failover. The client therefore never receives a
+role frame from a backend that is then abandoned, and a request that exhausts its
+candidates can still return an HTTP error status.
 
 ### Consequences
 
@@ -71,8 +76,8 @@ a backend that is then abandoned.
 * Good, because a client can treat the stream as coming from exactly one model.
 * Bad, because a backend that dies mid-stream yields a broken response instead
   of a transparent retry.
-* Bad, because pre-commit bytes are buffered briefly, adding a small delay before
-  the first frame reaches the client.
+* Bad, because the client sees no bytes, not even keepalives, until the first
+  content delta. Its idle timeout has to cover model loading and a long prefill.
 * Neutral, because role and keepalive frames are still parsed; the protocol
   adapter must classify frames (ADR-0008).
 
@@ -80,7 +85,8 @@ a backend that is then abandoned.
 
 * The state machine in `switchman-core` is a pure function from (state, event) to
   (state, action) and carries a Verus specification that no event sequence takes
-  `Committed(b)` to `Attempting(n)` or `Committed(b')`.
+  `Committed(b)` to `Attempting(n)` or `Committed(b')`, and that the outcome of a
+  committed request names `b`.
 * SPEC-0001 requires a test for each transition in the diagram below, including
   "error after commit passes through".
 
@@ -133,6 +139,7 @@ stateDiagram-v2
     Attempting --> Attempting: failure before content, next candidate (breaker, budget, timeout)
     Attempting --> Committed: first content or tool-call delta from backend
     Attempting --> Done: candidates exhausted or budget spent
+    Attempting --> Done: upstream finished without any content
     Committed --> Done: stream finished
     Committed --> Done: error passes through to client
     Done --> [*]
