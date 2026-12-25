@@ -65,8 +65,8 @@ What the router reads from each protocol, and what it does with it:
   conformance for MCP or A2A.
 * Bad, because three type systems (hand-written plus two crates) means three sets of
   structs to keep in step with upstream changes.
-* Bad, because the A2A crates are on different minor versions today (see Risks), so the
-  dependency pair needs checking, not just pinning.
+* Neutral, because the A2A crates carry different minor versions but share one set of
+  core types (see Risks).
 
 ### Confirmation
 
@@ -83,7 +83,7 @@ Serde types for chat, `rmcp` for MCP, `a2a-lf` plus `a2a-client-lf` for A2A.
 * Good, because each protocol's internals are available as typed data exactly where the
   router needs them.
 * Good, because `rmcp` implements MCP spec `2026-07-28` and is compatible with
-  `2025-11-25`, covering the versions homelab servers actually speak.
+  `2025-11-25`.
 * Good, because the A2A crates are the official `a2aproject/a2a-rs`, Apache-2.0.
 * Bad, because maintaining three type surfaces is more work than one.
 
@@ -110,10 +110,10 @@ Parse nothing; forward bytes and hope.
 
 ## Risks
 
-* The A2A pair is on different minors: `a2a-lf` is at 0.4.x (0.4.4 on crates.io) and
-  `a2a-client-lf` at 0.3.x (0.3.1). They come from the same repository, but different
-  minor versions do not guarantee agreement. Verify the two agree (compatible types, no
-  split behavior) before relying on the pair, and re-check on every upgrade.
+* The A2A pair is on different minors, `a2a-lf` 0.4.4 and `a2a-client-lf` 0.3.1, but the
+  two agree on core types: `a2a-client-lf` 0.3.1 depends on `a2a-lf ^0.4.4`, and Cargo
+  resolves both to a single `a2a-lf` 0.4.4. A later `a2a-lf` 0.5 would split the types, so
+  upgrade the two together and check that `cargo tree -i a2a-lf` still shows one version.
 
 ## Architecture Diagram
 
