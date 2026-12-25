@@ -15,6 +15,8 @@
 #   does not require it yet, so it reports without gating.
 # @joestump-agent 12/25/2026 - Check the Verus archive against the digest GitHub
 #   publishes for the release asset before running anything from it.
+# @joestump-agent 12/25/2026 - Pin a weekly Verus release. The archives of a
+#   rolling release return 404 once the next one ships.
 name: ci
 
 on:
@@ -84,8 +86,8 @@ jobs:
           unzip -q verus.zip
           echo "$(pwd)/$(basename "$(unzip -Z1 verus.zip | head -1)")" >> "${GITHUB_PATH}"
         env:
-          VERUS_URL: https://github.com/verus-lang/verus/releases/download/release/rolling/0.2026.12.23.ee52eac/verus-0.2026.12.23.ee52eac-x86-linux.zip
-          VERUS_SHA256: 74c95fa25b3f3b89a1eca5803a5da893f5015807344fd846372a1a022cde8096
+          VERUS_URL: https://github.com/verus-lang/verus/releases/download/release/0.2026.12.20.7c69201/verus-0.2026.12.20.7c69201-x86-linux.zip
+          VERUS_SHA256: eadaef1792343e7bb8c220d63411d228d898085f5a66bca79e15754cf443b365
       - run: make verify
 
   gitleaks:

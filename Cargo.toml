@@ -15,7 +15,7 @@ serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 # Pinned to the Verus release that `make verify` expects: the verifier ships a
 # vstd of the same commit and rejects a mismatch. Bump both together.
-vstd = { git = "https://github.com/verus-lang/verus.git", tag = "release/rolling/0.2026.12.23.ee52eac" }
+vstd = { git = "https://github.com/verus-lang/verus.git", tag = "release/0.2026.12.20.7c69201" }
 
 [profile.release]
 lto = true

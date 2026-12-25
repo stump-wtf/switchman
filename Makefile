@@ -18,15 +18,19 @@ check: lint test
 # ships its own pinned Rust toolchain, so it does not run under the 1.96 the
 # rest of this Makefile uses, and it is not part of `check`.
 #
-# Expects Verus release 0.2026.12.23.ee52eac, the release `Cargo.toml` pins
+# Expects Verus release 0.2026.12.20.7c69201, the release `Cargo.toml` pins
 # `vstd` to; the verifier rejects any other `vstd`. To install:
 #   rustup toolchain install 1.100.1
 #   download, from https://github.com/verus-lang/verus/releases, the asset
-#   verus-0.2026.12.23.ee52eac-<platform>.zip of tag
-#   release/rolling/0.2026.12.23.ee52eac, unzip it, and put its directory on
+#   verus-0.2026.12.20.7c69201-<platform>.zip of tag
+#   release/0.2026.12.20.7c69201, unzip it, and put its directory on
 #   PATH (it holds `verus` and `cargo-verus`).
 #
+# Pin a weekly `release/<version>`, never a `release/rolling/<version>`: Verus
+# deletes the archives of a rolling release when the next one ships.
+#
 # @joestump-agent 12/25/2026 - Added with the Verus proofs.
+# @joestump-agent 12/25/2026 - Moved from a rolling to a weekly release.
 VERUS_TOOLCHAIN := 1.100.1
 
 verify:
