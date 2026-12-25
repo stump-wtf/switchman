@@ -16,7 +16,7 @@ requires: [SPEC-0003]
 
 Policy evaluation is the single place where a request is allowed, denied, or steered to
 specific backends. A policy is a set of Common Expression Language (CEL) expressions,
-evaluated with the `cel-interpreter` crate over the content-free **request view** and
+evaluated with the `cel` crate over the content-free **request view** and
 the classifier **labels** (ADR-0004). It runs before any backend is contacted. Its
 output is an allow or deny decision plus an optional rewrite of the candidate list that
 [SPEC-0001](../request-routing/spec.md) consumes. Evaluation is a pure, synchronous
@@ -73,6 +73,11 @@ error response and no backend MAY be contacted. The error detail MUST be recorde
 - **WHEN** an expression orders a string label against an integer (`labels.topic > 1`)
 - **THEN** the outcome is error, the request is refused and the detail is recorded on the trace
 
+#### Scenario: Missing label in an allow rule
+
+- **WHEN** the allow expression is `labels['risk'] != 'high'` and no classifier produced the declared label `risk`
+- **THEN** the outcome is error and the request is refused, as it is for `labels.risk != 'high'`
+
 #### Scenario: Equality across types is not an error
 
 - **WHEN** an expression tests a string label for equality with an integer (`labels.topic == 1`)
@@ -84,10 +89,19 @@ Each evaluation SHALL run under a configured deadline. When the deadline passes 
 evaluation completes, the outcome SHALL be `error` with detail `deadline_exceeded`,
 and the request SHALL be refused. A new evaluation MUST start with a full budget.
 
+The deadline is cooperative. It SHALL be checked before and after each expression and on
+every iteration of a list macro inside one. An expression stopped this way SHALL yield
+`error` even when another operand of `||` or `&&` would decide the result.
+
 #### Scenario: Deadline passes
 
 - **WHEN** evaluation has not completed when the deadline elapses
 - **THEN** the request is refused with detail `deadline_exceeded` and no backend is contacted
+
+#### Scenario: Deadline passes inside one expression
+
+- **WHEN** the allow expression nests list macros that would run for seconds and the deadline is 10 ms
+- **THEN** evaluation stops at the deadline instead of finishing the expression, and the request is refused with detail `deadline_exceeded`
 
 ### Requirement: Candidate List Rewrite Operations
 
@@ -123,8 +137,9 @@ no attempt made.
 ### Requirement: Unknown Label Is a Startup Error
 
 Label keys SHALL be declared in configuration before they can be used. At startup the
-shell MUST compile every expression and check each variable it references against the
-declared set. An expression referencing an undeclared label key, an unknown field or a
+shell MUST compile every expression and check each variable, label key and request field
+it references against the declared set. An index on `labels` that is not a string literal
+cannot be checked and SHALL fail startup too. An expression referencing an undeclared label key, an unknown field or a
 wrong type SHALL fail startup with the expression and the offending name in the error.
 Such a mistake MUST NOT be detected first at request time.
 
@@ -132,6 +147,11 @@ Such a mistake MUST NOT be detected first at request time.
 
 - **WHEN** an expression reads `labels.topics` and only `topic` is declared
 - **THEN** startup fails naming `labels.topics`
+
+#### Scenario: Label key computed at run time
+
+- **WHEN** an expression reads `labels[request.model]`
+- **THEN** startup fails naming the expression
 
 #### Scenario: Runtime value absent
 

@@ -3,23 +3,20 @@
 ## Context
 
 [ADR-0004](../../../adrs/ADR-0004-cel-policy-over-labels-never-content.md) chooses CEL,
-via `cel-interpreter` 0.10, evaluated over a content-free request view and classifier
+via the `cel` crate, evaluated over a content-free request view and classifier
 labels. [SPEC-0002](spec.md) specifies the outcomes, the fail-closed rule, the deadline,
 the rewrite operations and the startup checks. The evaluation function sits in the pure
 decision core (ADR-0001); the shell compiles the policy and owns the clock.
 
-Checked facts the design relies on: `cel-interpreter` 0.10.0 exposes
-`Program::compile(&str) -> Result<Program, ParseErrors>`, `Program::execute(&Context)`
-and `Program::references()`, which reports the variables a program uses. It has no
-evaluation cost limit, deadline or cancellation hook. Measured on 0.10.0:
+Checked facts the design relies on, measured on `cel` 0.16.1:
 
-- `Program::compile` panics on some malformed input (`a &&`, `1 +`) instead of
-  returning `ParseErrors`. The shell must catch the unwind to report a configuration
-  error.
-- `labels.key` on a missing key is an error, but `labels['key']` is null. An allow
-  expression `labels['risk'] != 'high'` is therefore `true` when `risk` is absent.
-- `has(labels.key)` and `'key' in labels` work. The optional form `labels[?'key']` does
-  not parse.
+- `Program::compile` returns an error on malformed input (`a &&`, `1 +`, `labels[`) and
+  does not panic.
+- `labels.key` and `labels['key']` both raise an error when the key is missing.
+  `has(labels.key)` and `'key' in labels` are the guards.
+- `Context::set_interrupt` stops a running list macro; nothing polls the handle outside
+  one.
+- `Program::expression()` exposes the syntax tree.
 
 ## Goals / Non-Goals
 
@@ -69,15 +66,17 @@ specification forbids. Validation in the core is a pure function Verus can check
 - Mutation through custom CEL functions: rejected, custom functions widen the
   language and are not verified.
 
-### Startup check uses `references()` against a declared set
+### Startup check walks the syntax tree against a declared set
 
-**Choice**: at startup every expression is compiled and its referenced variables are
-compared with the declared roots and label keys. CEL resolves fields dynamically at
-run time, so a field check on the typed view is done by the shell against the view
-definition, and unknown label keys against the declaration list.
+**Choice**: at startup the shell compiles every expression and walks its syntax tree.
+It compares each root with `request` and `labels`, each label key with the declaration
+list, and each direct field of `request` with the view definition. `labels.key` and
+`labels['key']` are the same key; any other index on `labels` is refused.
 
-**Rationale**: CEL has no static type checker in this crate; `references()` is the
-hook that exists. Declaring label keys turns a classifier typo into a startup error.
+**Rationale**: the crate has no static type checker, and `Program::references()` reports
+only the roots (`labels`, not `labels.topics`), so it cannot find a typo in a key. The
+tree behind `Program::expression()` can. Declaring label keys turns a classifier typo
+into a startup error.
 
 ### Absent label values
 
@@ -86,27 +85,29 @@ Authors guard it with `has(labels.key)`, and an unguarded read yields the `error
 outcome.
 
 **Rationale**: classifiers fail soft ([SPEC-0003](../classification/spec.md)), so
-absence is normal and policy must decide what it means. On 0.10.0 only field access
-(`labels.key`) gives the `error` outcome. Index access gives null and can fail open, so
-with that version the startup check must reject index access on `labels`. The renamed
-crate `cel` 0.16.1 raises an error for both forms.
+absence is normal and policy must decide what it means. `cel` raises an error for both
+`labels.key` and `labels['key']`, so a forgotten guard refuses the request instead of
+allowing it.
 
-### Deadline is cooperative, measured by the shell
+### Deadline is cooperative, polled inside loops
 
-**Choice**: evaluation is pure and synchronous, so the core cannot be interrupted. The
-shell records the start time, runs evaluation, and the core compares an injected
-`now` reading against the deadline before and after each expression and before the
-rewrite is applied. A budget spent on one expression leaves less for the next.
+**Choice**: the shell owns the clock and passes the core an interrupt handle that turns
+true at the deadline. The core checks it before and after each expression and before the
+rewrite is applied, and hands it to `cel`, which polls it on every iteration of a list
+macro. The core maps an interrupted evaluation to `deadline_exceeded`. A budget spent on
+one expression leaves less for the next.
 
-**Rationale**: without a cancellation hook in the crate, a hard stop mid-expression is
-not available; the cooperative check bounds the number of expressions run past the
-deadline to at most one.
+**Rationale**: only list macros can make a short expression expensive, and those are
+where `cel` polls. Three nested `all` over 200 elements ran for 3 s without a handle and
+stopped at 10 ms with a 10 ms deadline. `cel` does not let `||` or `&&` absorb an
+interruption, so a timeout cannot turn into an allow.
 
 **Alternatives considered**:
 - Running evaluation on a dedicated thread and abandoning it on timeout: rejected, it
   would allow a runaway evaluation to keep a core thread and the pure-core rule
   (no threads in the core) would be bent in the shell.
-- A per-expression instruction or cost limit: not available in the crate as documented.
+- An iteration budget alone (`RuntimeOptions::with_max_iterations`): deterministic, but it
+  limits loops rather than time. It can be added beside the deadline later.
 
 ## Architecture
 
@@ -140,7 +141,7 @@ besides the adapter is the classifier layer.
 
 ## Risks / Trade-offs
 
-- **Cooperative deadline** → one expression can run past the deadline, by seconds if it nests list macros (three nested `all` over 200 elements took 2 s). Mitigation: expressions are short and user-authored; the deadline still refuses the request.
+- **Cooperative deadline** → a single function call outside a list macro finishes before the deadline is noticed. A regular expression and a substring search over an 8 MiB string took 2.6 ms against a 1 ms deadline. Accepted: the request view holds no content, so its strings are short, and the late result still refuses the request.
 - **Dynamic field access in CEL** → a typo inside `request` may surface at run time rather than startup. Mitigation: the shell checks field paths against the view definition; see Open Questions.
 - **Fail closed on a bug** → a broken policy takes the proxy down for requests rather than letting one through. Intended.
 - **Reason string returned to clients** → may disclose configuration. Accepted for a single-user proxy; the trace always carries it.
@@ -151,8 +152,6 @@ Greenfield; nothing to migrate.
 
 ## Open Questions
 
-- Should switchman use `cel` 0.16.1, the renamed successor of `cel-interpreter`? It raises an error on a missing key in both access forms, returns a parse error where 0.10.0 panics, and has an interrupt handle that would allow a hard deadline. See the risks in [ADR-0004](../../../adrs/ADR-0004-cel-policy-over-labels-never-content.md).
 - Do policies rewrite the candidate list at all? ADR-0004 gives policy two inputs, `request` and `labels`, and evaluates it before routing. The rewrite operations need the candidate names in scope (`candidates.filter(...)`) and a list that already exists, so policy would have to run after routing. Either `candidates` becomes a third input for the `route` expression only, or the rewrite operations go.
-- Can field paths inside `request` be checked statically at startup, given dynamic resolution, or must the view be exposed as a map built from a fixed key list?
-- Is the cooperative deadline sufficient, or should evaluation move to a dedicated cancellable task in the shell at the cost of a core thread?
+- Field names reached through a macro variable (`request.tools.exists(t, t.nme == 'x')`) are not covered by the startup check and fail closed at run time. Is that enough, or should the check follow macro variables?
 - Default deadline value; the configuration specification owns the key, this one fixes only its existence.
