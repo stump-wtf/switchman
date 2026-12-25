@@ -45,8 +45,8 @@ does not need.
 
 A router is a pure function from (request view, labels, a snapshot passed by value) to an
 ordered list of candidates. The snapshot holds each backend's health, latency and number
-of requests in flight. Each candidate names a backend and carries
-the reason it was chosen. The state machine (ADR-0002) then walks that list: it tries
+of requests in flight. Each candidate names a backend and carries the reason it was
+chosen. The state machine (ADR-0002) then walks that list: it tries
 candidates in order, moving to the next one or giving up only while in `Attempting`, and
 commits on the first content byte.
 
@@ -63,16 +63,25 @@ Why ordered candidates separate routing from the failover state machine:
   changes") would be per-router code instead of core code. Ordering decouples them: the
   state machine consumes the list the same way regardless of which router produced it.
 
+A router sees eligible backends only. Before it runs, the core leaves out every backend
+that policy does not permit (ADR-0004), that is unavailable, or that is known to lack a
+tool or the context length the request needs (ADR-0008). These checks do not depend on
+the router: exactly one router runs per request, so a check that lived in one of them
+would be missing from the others, and least-in-flight would offer an idle backend that
+cannot serve the request.
+
 Built-in routers:
 
 * static priority: order backends by a configured priority list
-* least-latency: order by exponential weighted moving average (EWMA) latency
+* least-latency: order by exponential weighted moving average (EWMA) latency, with
+  backends that have not been observed yet first, so that each one gets tried
 * least-in-flight: order by the number of requests switchman has open on each backend, so
   concurrent requests spread out. It is the only built-in that balances load: the others
   give requests that arrive together the same first candidate
 * cost-aware: order by token cost, using the cost data the protocol layer supplies
-* capability match: order backends that satisfy a required capability (for example, an
-  MCP backend whose tool listing covers the requested tools)
+* capability match: put backends known to have the required capability first (for
+  example, an MCP backend whose tool listing covers the requested tools), ahead of
+  backends whose capability is unknown
 
 The pluggability mechanism is a trait implemented by these built-ins and registered as
 trait objects in the binary. WASM and a config DSL were considered and rejected below;
@@ -97,8 +106,8 @@ compiled-in trait implementations are recommended first.
 
 Confirmed by SPEC-0001 (request-routing). Tests assert that each built-in returns a
 total order over candidates for a fixed snapshot, that the same input produces the same
-order, and that the state machine walks any order without violating the commit
-invariant.
+order, that no built-in returns a backend that was left out as ineligible, and that the
+state machine walks any order without violating the commit invariant.
 
 ## Pros and Cons of the Options
 
@@ -149,9 +158,12 @@ Routing rules expressed in a small language inside the TOML config.
 
 ```mermaid
 flowchart LR
-    RV[request view] --> R[router trait impl<br/>static priority / least-latency<br/>least-in-flight / cost-aware<br/>capability match]
+    POL[backends permitted by policy] --> EL[eligible backends<br/>with their snapshot:<br/>permitted, available,<br/>not known to lack a capability]
+    S[health, latency and<br/>in-flight snapshot<br/>passed by value] --> EL
+    RV[request view] --> EL
+    EL --> R
+    RV --> R[router trait impl<br/>static priority / least-latency<br/>least-in-flight / cost-aware<br/>capability match]
     L[labels<br/>from classifiers] --> R
-    S[health, latency and<br/>in-flight snapshot<br/>passed by value] --> R
     R -->|ordered candidates<br/>backend + reason| SM[failover state machine]
     SM -->|Routing| SM
     SM -->|"Attempting(n): try next candidate<br/>or give up"| SM

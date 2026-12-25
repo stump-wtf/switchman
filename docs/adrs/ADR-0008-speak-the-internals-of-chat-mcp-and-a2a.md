@@ -51,7 +51,10 @@ What the router reads from each protocol, and what it does with it:
 * MCP (`rmcp`, official Rust SDK, client role):
   * Use the client to learn a backend's tool listing.
   * Treat the tool listing as a routing constraint: a backend that does not expose the
-    required tools is not a candidate, not merely deprioritised.
+    required tools is not a candidate, not merely deprioritised. This holds whichever
+    router is configured (ADR-0005).
+  * Treat a missing listing as unknown, not as empty: a plain model server has no tool
+    listing and stays a candidate.
 * A2A (`a2a-lf` 0.4.x core types + `a2a-client-lf` 0.3.x client, from the official
   `a2aproject/a2a-rs`):
   * Read the skills an agent card declares.
