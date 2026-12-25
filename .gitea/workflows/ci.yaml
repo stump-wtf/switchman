@@ -1,0 +1,65 @@
+# switchman CI: lint + test + secret scan.
+#
+# Runs the same `make` targets as local development. The Rust jobs run in a
+# pinned official Rust image, which carries cargo, clippy, rustfmt and make
+# but no node, so checkout is a plain git fetch instead of actions/checkout.
+# It fetches anonymously, which works while the repository is public; a
+# private one would need the job token on the remote URL.
+#
+# @joestump-agent 12/25/2026 - Added with the scaffold.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ gitea.workflow }}-${{ gitea.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    container:
+      image: rust:1.96
+    steps:
+      - name: checkout
+        run: |
+          git init -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          git fetch -q --depth=1 origin "${GITHUB_REF}" \
+            || git fetch -q --depth=1 origin "${GITHUB_SHA}"
+          git checkout -q --detach FETCH_HEAD
+      - run: make lint
+
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    container:
+      image: rust:1.96
+    steps:
+      - name: checkout
+        run: |
+          git init -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          git fetch -q --depth=1 origin "${GITHUB_REF}" \
+            || git fetch -q --depth=1 origin "${GITHUB_SHA}"
+          git checkout -q --detach FETCH_HEAD
+      - run: make test
+
+  gitleaks:
+    name: gitleaks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Scan for secrets
+        uses: docker://ghcr.io/gitleaks/gitleaks:v8.30.1
+        with:
+          args: detect --redact --verbose --source .

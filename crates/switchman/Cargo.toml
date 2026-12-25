@@ -1,0 +1,13 @@
+[package]
+name = "switchman"
+description = "Lightweight LLM router for local open-source models"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+clap.workspace = true
+figment.workspace = true
+serde.workspace = true
+toml.workspace = true
