@@ -80,8 +80,9 @@ compiled-in trait implementations are recommended first.
 
 ### Consequences
 
-* Good, because routing is a pure, synchronous function in `switchman-core`, covered by
-  Verus like the rest of the decision core.
+* Good, because routing is a pure, synchronous function in `switchman-core`, so it can be
+  verified with Verus. It is not verified yet: only the failover state machine (ADR-0002)
+  carries proofs today, and no router has been written.
 * Good, because the failover state machine is written once and exercised identically for
   every router.
 * Bad, because adding a new routing strategy requires rebuilding the binary; there is no
@@ -105,7 +106,8 @@ invariant.
 
 The router is a pure function over (request view, labels, snapshot by value). Built-ins are compiled in; the binary registers them as trait objects.
 
-* Good, because purity keeps the router in the verified core (ADR-0001).
+* Good, because purity keeps the router in the decision core, where Verus can check it
+  (ADR-0001).
 * Good, because the ordered list composes naturally with the ADR-0002 state machine:
   failover is "move to the next candidate", not router-private logic.
 * Good, because trait objects registered in the binary need no loader, sandbox or ABI
