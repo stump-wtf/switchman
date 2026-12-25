@@ -5,7 +5,7 @@
 [ADR-0004](../../../adrs/ADR-0004-cel-policy-over-labels-never-content.md) chooses CEL,
 via the `cel` crate, evaluated over a content-free request view and classifier
 labels. [SPEC-0002](spec.md) specifies the outcomes, the fail-closed rule, the deadline,
-the rewrite operations and the startup checks. The evaluation function sits in the pure
+the backend list and the startup checks. The evaluation function sits in the pure
 decision core (ADR-0001); the shell compiles the policy and owns the clock.
 
 Checked facts the design relies on, measured on `cel` 0.16.1:
@@ -22,7 +22,8 @@ Checked facts the design relies on, measured on `cel` 0.16.1:
 
 ### Goals
 
-- One pure function: (compiled policy, request view, labels, candidates) to outcome.
+- One pure function: (compiled policy, request view, labels, configured backend names) to
+  outcome.
 - Content unreachable by construction, not by convention.
 - Mistakes surface at startup, not on a live request.
 - A dry-run that uses the exact server code path.
@@ -35,36 +36,41 @@ Checked facts the design relies on, measured on `cel` 0.16.1:
 
 ## Decisions
 
-### One policy object, four optional CEL expressions
+### One policy object, three optional CEL expressions
 
 **Choice**: a policy is named expressions: `allow` (bool, default `true`), `reason`
-(string, default `"denied by policy"`), `route` (list of backend names, optional) and
-`label` declarations. No rule chain.
+(string, default `"denied by policy"`) and `backends` (list of backend names, optional),
+plus the `label` declarations. No rule chain.
 
-**Rationale**: a single boolean plus a route expression is enough for a homelab, and
+**Rationale**: a single boolean plus a backend list is enough for a homelab, and
 "deny wins" is trivial when there is only one allow expression. The reason is a separate
 expression so it can cite the values that triggered the denial.
 
 **Alternatives considered**:
 - Ordered rules with `when` and `effect`: rejected, ordering semantics and shadowing
   cost more than they give one user.
-- Separate `filter`, `reorder`, `pin` expressions: rejected; three overlapping
-  expressions would need precedence rules. One expression returning a validated list
-  covers all three operations.
+- A separate expression to pin one backend: rejected, a list of one does it.
 
-### Rewrite is "return a list of names", validated by the core
+### Policy limits the backends before routing
 
-**Choice**: `route` returns a list of strings. The core checks membership and
-uniqueness, maps names back to candidates (keeping each candidate's original reason
-plus a `policy` marker) and refuses anything else.
+**Choice**: `backends` reads `request` and `labels` like every other expression and returns
+the names a request may use. The core checks that each name is configured and appears once,
+and passes the set to the eligibility step of [SPEC-0001](../request-routing/spec.md).
 
-**Rationale**: CEL list comprehensions (`candidates.filter(...)`) already express
-filter, reorder and pin. Helper functions would need registration, which this
-specification forbids. Validation in the core is a pure function Verus can check.
+**Rationale**: [ADR-0004](../../../adrs/ADR-0004-cel-policy-over-labels-never-content.md)
+gives policy two inputs and runs it before routing. Returning names needs no third input:
+`labels.topic == 'code' ? ['b', 'c'] : ['a', 'b', 'c']` evaluates to a list on `cel`
+0.16.1. The router then balances over exactly the backends that remain.
 
 **Alternatives considered**:
-- Mutation through custom CEL functions: rejected, custom functions widen the
-  language and are not verified.
+- `candidates` as a third input, evaluated after routing: rejected. It breaks the input rule
+  of ADR-0004, splits policy into a part before and a part after routing, and unbalances
+  least-in-flight (24 and 8 instead of 16 and 16 in the model described in SPEC-0001's
+  [design](../request-routing/design.md)).
+- A list whose order overrides the router: rejected, the order would have two owners. A
+  router already receives the labels and can order by them.
+- Custom CEL functions that change a list: rejected, custom functions widen the language
+  and are not verified.
 
 ### Startup check walks the syntax tree against a declared set
 
@@ -93,7 +99,7 @@ allowing it.
 
 **Choice**: the shell owns the clock and passes the core an interrupt handle that turns
 true at the deadline. The core checks it before and after each expression and before the
-rewrite is applied, and hands it to `cel`, which polls it on every iteration of a list
+backend list is applied, and hands it to `cel`, which polls it on every iteration of a list
 macro. The core maps an interrupted evaluation to `deadline_exceeded`. A budget spent on
 one expression leaves less for the next.
 
@@ -123,12 +129,12 @@ flowchart TD
     L[labels from SPEC-0003] --> E
     E -->|allow false| D[deny with reason]
     E -->|runtime failure or deadline| Er[error, fail closed]
-    E -->|no route expression| K[allow, candidates unchanged]
-    E -->|route returns list| VAL{valid subset, unique?}
+    E -->|no backends expression| K[allow, every backend permitted]
+    E -->|backends returns list| VAL{configured, unique?}
     VAL -->|no| Er
     VAL -->|empty| D
-    VAL -->|yes| K2[allow, rewritten candidates]
-    K --> S[SPEC-0001 state machine]
+    VAL -->|yes| K2[allow, only the listed backends]
+    K --> S[SPEC-0001 eligibility and router]
     K2 --> S
     D --> HTTP[4xx to client, no backend]
     Er --> HTTP
@@ -143,6 +149,7 @@ besides the adapter is the classifier layer.
 
 - **Cooperative deadline** → a single function call outside a list macro finishes before the deadline is noticed. A regular expression and a substring search over an 8 MiB string took 2.6 ms against a 1 ms deadline. Accepted: the request view holds no content, so its strings are short, and the late result still refuses the request.
 - **Dynamic field access in CEL** → a typo inside `request` may surface at run time rather than startup. Mitigation: the shell checks field paths against the view definition; see Open Questions.
+- **A mistyped backend name** → names are values, not references, so the startup check cannot see them. The request that evaluates to one is refused, and the dry run finds it before that.
 - **Fail closed on a bug** → a broken policy takes the proxy down for requests rather than letting one through. Intended.
 - **Reason string returned to clients** → may disclose configuration. Accepted for a single-user proxy; the trace always carries it.
 
@@ -152,6 +159,5 @@ Greenfield; nothing to migrate.
 
 ## Open Questions
 
-- Do policies rewrite the candidate list at all? ADR-0004 gives policy two inputs, `request` and `labels`, and evaluates it before routing. The rewrite operations need the candidate names in scope (`candidates.filter(...)`) and a list that already exists, so policy would have to run after routing. Either `candidates` becomes a third input for the `route` expression only, or the rewrite operations go.
 - Field names reached through a macro variable (`request.tools.exists(t, t.nme == 'x')`) are not covered by the startup check and fail closed at run time. Is that enough, or should the check follow macro variables?
 - Default deadline value; the configuration specification owns the key, this one fixes only its existence.

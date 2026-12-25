@@ -14,12 +14,12 @@ requires: [SPEC-0003]
 
 ## Overview
 
-Policy evaluation is the single place where a request is allowed, denied, or steered to
+Policy evaluation is the single place where a request is allowed, denied, or limited to
 specific backends. A policy is a set of Common Expression Language (CEL) expressions,
 evaluated with the `cel` crate over the content-free **request view** and
-the classifier **labels** (ADR-0004). It runs before any backend is contacted. Its
-output is an allow or deny decision plus an optional rewrite of the candidate list that
-[SPEC-0001](../request-routing/spec.md) consumes. Evaluation is a pure, synchronous
+the classifier **labels** (ADR-0004). It runs once per request, after classification and
+before routing. Its output is an allow or deny decision plus, optionally, the backends the
+request may use; [SPEC-0001](../request-routing/spec.md) orders those. Evaluation is a pure, synchronous
 function in the decision core; the shell compiles the policy at startup and enforces
 the deadline.
 
@@ -103,36 +103,44 @@ every iteration of a list macro inside one. An expression stopped this way SHALL
 - **WHEN** the allow expression nests list macros that would run for seconds and the deadline is 10 ms
 - **THEN** evaluation stops at the deadline instead of finishing the expression, and the request is refused with detail `deadline_exceeded`
 
-### Requirement: Candidate List Rewrite Operations
+### Requirement: Permitted Backends
 
-A policy MAY rewrite the candidate list only through three well-defined operations,
-each expressed as a CEL expression that returns a list of backend names drawn from the
-incoming candidates:
+A policy MAY limit the backends a request can use through one optional expression,
+`backends`, that returns a list of backend names. It SHALL read the same two inputs as
+every other policy expression. Without it, every configured backend is permitted.
 
-- **filter**: return a subset of the candidates, in any order.
-- **reorder**: return all candidates in a different order.
-- **pin**: return exactly one candidate.
+The core MUST validate the result: every name MUST be a configured backend, and no name
+MAY appear twice. A result that fails validation SHALL produce the `error` outcome. An
+empty list SHALL produce the `deny` outcome.
 
-The result MUST be validated by the core: every returned name MUST be in the incoming
-list, and no name MAY appear twice. A result that fails validation SHALL produce the
-`error` outcome. A backend the router did not offer MUST NOT be added by policy. When
-the result is an empty list, the request SHALL be refused with a terminal error and
-no attempt made.
+The expression limits; it does not order. The position of a name in the list MUST NOT
+affect routing, because the order belongs to the router (ADR-0005). A permitted backend
+can still be left out as ineligible (SPEC-0001).
 
-#### Scenario: Filter to labeled backends
+#### Scenario: Limit by label
 
-- **WHEN** candidates are `[a, b]` and the route expression keeps only `b`
-- **THEN** the state machine receives `[b]`
+- **WHEN** `a`, `b` and `c` are configured, the expression is `labels.topic == 'code' ? ['b', 'c'] : ['a', 'b', 'c']` and the label `topic` is `code`
+- **THEN** routing considers only `b` and `c`, in the order the router gives them
 
-#### Scenario: Pin a backend the router did not offer
+#### Scenario: Pin to one backend
 
-- **WHEN** the route expression returns `["c"]` and `c` is not a candidate
+- **WHEN** the expression returns `['b']`
+- **THEN** `b` is the only possible candidate, and the request fails when `b` does
+
+#### Scenario: Unknown backend
+
+- **WHEN** the expression returns `['z']` and `z` is not configured
 - **THEN** the outcome is `error` and the request is refused
 
-#### Scenario: Deny wins over rewrite
+#### Scenario: No backend permitted
 
-- **WHEN** the allow expression is false and the route expression returns a valid list
-- **THEN** the outcome is deny and the rewritten list is discarded
+- **WHEN** the expression returns `[]`
+- **THEN** the outcome is deny and no backend is contacted
+
+#### Scenario: Deny wins over the backend list
+
+- **WHEN** the allow expression is false and the `backends` expression returns a valid list
+- **THEN** the outcome is deny and the list is discarded
 
 ### Requirement: Unknown Label Is a Startup Error
 
@@ -162,8 +170,8 @@ Such a mistake MUST NOT be detected first at request time.
 
 The binary SHALL provide a CLI subcommand that evaluates the policy against a supplied
 request view and labels without contacting any backend and without starting the HTTP
-listener. It SHALL print the outcome, the reason or detail, and the resulting candidate
-list. It MUST use the same core evaluation function as the server. The flag names are
+listener. It SHALL print the outcome, the reason or detail, and the permitted backends.
+It MUST use the same core evaluation function as the server. The flag names are
 owned by the configuration specification ([SPEC-0006](../configuration/spec.md)).
 
 #### Scenario: Check a rule before reloading
@@ -173,11 +181,11 @@ owned by the configuration specification ([SPEC-0006](../configuration/spec.md))
 
 ### Requirement: Error Handling Standards
 
-Policy failures MUST be distinct sentinel variants (compile error, unknown reference, invalid rewrite, deadline exceeded, runtime error), each wrapped with the expression name and the offending detail. No failure MAY be swallowed or defaulted to allow. Failures MUST be reported as structured fields on the trace.
+Policy failures MUST be distinct sentinel variants (compile error, unknown reference, invalid backend list, deadline exceeded, runtime error), each wrapped with the expression name and the offending detail. No failure MAY be swallowed or defaulted to allow. Failures MUST be reported as structured fields on the trace.
 
-#### Scenario: Invalid reorder
+#### Scenario: Duplicate backend
 
-- **WHEN** the route expression returns `[b, b]`
+- **WHEN** the `backends` expression returns `['b', 'b']`
 - **THEN** the error records the expression name, the list returned and the rule broken (`duplicate`)
 
 ## Design Notes
