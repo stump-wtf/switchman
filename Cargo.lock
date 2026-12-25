@@ -114,6 +114,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
+name = "convert_case"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6245d59a3e82a7fc217c5828a6692dbc6dfb63a0c8c90495621f7b9d79704a0e"
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -300,6 +306,9 @@ dependencies = [
 [[package]]
 name = "switchman-core"
 version = "0.0.1"
+dependencies = [
+ "vstd",
+]
 
 [[package]]
 name = "syn"
@@ -321,6 +330,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "synstructure"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "728a70f3dbaf5bab7f0c4b1ac8d7ae5ea60a4b5549c8a5914361c99147a709d2"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -429,6 +449,65 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "verus_builtin"
+version = "0.0.0-2026-12-13-1030"
+source = "git+https://github.com/verus-lang/verus.git?tag=release%2Frolling%2F0.2026.12.23.ee52eac#ee52eaca819fcd2198b85fc5a058343fb9dff561"
+
+[[package]]
+name = "verus_builtin_macros"
+version = "0.0.0-2026-12-20-0236"
+source = "git+https://github.com/verus-lang/verus.git?tag=release%2Frolling%2F0.2026.12.23.ee52eac#ee52eaca819fcd2198b85fc5a058343fb9dff561"
+dependencies = [
+ "convert_case",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+ "synstructure",
+ "verus_prettyplease",
+ "verus_syn",
+]
+
+[[package]]
+name = "verus_prettyplease"
+version = "0.0.0-2026-12-06-0432"
+source = "git+https://github.com/verus-lang/verus.git?tag=release%2Frolling%2F0.2026.12.23.ee52eac#ee52eaca819fcd2198b85fc5a058343fb9dff561"
+dependencies = [
+ "proc-macro2",
+ "verus_syn",
+]
+
+[[package]]
+name = "verus_state_machines_macros"
+version = "0.0.0-2026-12-06-0432"
+source = "git+https://github.com/verus-lang/verus.git?tag=release%2Frolling%2F0.2026.12.23.ee52eac#ee52eaca819fcd2198b85fc5a058343fb9dff561"
+dependencies = [
+ "indexmap",
+ "proc-macro2",
+ "quote",
+ "verus_syn",
+]
+
+[[package]]
+name = "verus_syn"
+version = "0.0.0-2026-12-06-0432"
+source = "git+https://github.com/verus-lang/verus.git?tag=release%2Frolling%2F0.2026.12.23.ee52eac#ee52eaca819fcd2198b85fc5a058343fb9dff561"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "unicode-ident",
+]
+
+[[package]]
+name = "vstd"
+version = "0.0.0-2026-12-20-0236"
+source = "git+https://github.com/verus-lang/verus.git?tag=release%2Frolling%2F0.2026.12.23.ee52eac#ee52eaca819fcd2198b85fc5a058343fb9dff561"
+dependencies = [
+ "verus_builtin",
+ "verus_builtin_macros",
+ "verus_state_machines_macros",
+]
 
 [[package]]
 name = "windows-link"

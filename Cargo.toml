@@ -13,8 +13,16 @@ clap = { version = "4", features = ["derive", "env"] }
 figment = { version = "0.10", features = ["env", "toml"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
+# Pinned to the Verus release that `make verify` expects: the verifier ships a
+# vstd of the same commit and rejects a mismatch. Bump both together.
+vstd = { git = "https://github.com/verus-lang/verus.git", tag = "release/rolling/0.2026.12.23.ee52eac" }
 
 [profile.release]
 lto = true
 codegen-units = 1
 strip = true
+
+[workspace.lints.rust]
+# Verus sets this cfg while verifying; rustc warns on it during a normal build
+# unless it is declared.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
