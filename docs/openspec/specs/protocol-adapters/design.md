@@ -17,7 +17,7 @@ The adapters' output feeds the request view consumed by policy and routing ([SPE
 - Record exact backend-reported token usage when present.
 - Carry A2A and MCP traffic from clients, with the same token, policy and trace as chat.
 - Never run an agent's or a tool's work twice because of a retry.
-- Use MCP tool listings as a routing constraint, and keep an A2A task with its owner.
+- Use MCP tool listings as a routing constraint on MCP tool calls, and keep an A2A task with its owner.
 - Forward unknown request fields unchanged so backend-specific knobs keep working.
 
 ### Non-Goals
@@ -116,8 +116,9 @@ enum FrameEffect { Commit, Fail, End, Neutral }
 ### Capability constraints, not labels, for tools
 
 **Choice**: An MCP backend's tool listing is exposed as a capability constraint: structured data routing matches against, alongside health and latency snapshots.
-**Rationale**: A request that defines tools a backend cannot serve should be constrained away from that backend, which is a routing decision, not a classification label. Constraints feed the eligibility step of [SPEC-0001](../request-routing/spec.md), which runs before every router.
+**Rationale**: A call to a tool that a backend does not have must not go to that backend, which is a routing decision, not a classification label. Constraints feed the eligibility step of [SPEC-0001](../request-routing/spec.md), which runs before every router.
 **Alternatives considered**:
+- Applying listings to chat requests: rejected, the tools in a chat request run on the client. The model only asks for them, so a listing does not say whether the backend can serve the request.
 - Labels only: rejected, labels are advisory and would let routing pick a backend that structurally cannot serve the request.
 - Fetching listings per request: rejected, latency on the request path; listings are fetched with a bounded timeout and cached per backend.
 
@@ -186,5 +187,5 @@ The transport carries bytes for every adapter. Each adapter turns requests into 
 - Whether to find a task's owner after a restart by asking every backend with `GetTask`.
 - Whether to carry MCP revision `2025-11-25`, whose sessions would need the same ownership table keyed by `Mcp-Session-Id`, and A2A's HTTP+JSON binding.
 - Which built-in heuristic to use for the prompt token estimate (chars-per-token, tokeniser-lite, or per-backend calibration), and whether to expose it as configuration.
-- Whether MCP listings should be refreshed on a timer, on backend health changes, or only at startup.
+- Whether MCP listings should be refreshed on a timer, on backend health changes, or only at startup. Until a refresh, a tool that a server has added since its last listing is refused as `missing_tool`, even though the server's own answer to `tools/list` already shows it to the client.
 - Whether `/v1/chat/completions` should accept a `stream_options`-style usage request knob from clients, or always ask backends for usage.

@@ -16,7 +16,7 @@ requires: [SPEC-0001]
 
 switchman inspects and manages protocols through a pluggable framework ([ADR-0008](../../../adrs/ADR-0008-speak-the-internals-of-chat-mcp-and-a2a.md)). Every protocol is an **adapter** behind one interface, and every adapter runs over one shared HTTP transport, HTTP/1.1 or HTTP/2. The first three adapters all carry client traffic and are built in this order: OpenAI-compatible `/v1/chat/completions`, A2A, MCP.
 
-An adapter turns its protocol into neutral terms. Requests become the content-free request view that policy and routing consume ([SPEC-0001](../request-routing/spec.md)). Response frames become effects that say when the first content arrives ([ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-first-content-byte.md)). A backend's MCP tool listing becomes a capability constraint, not a mere label, and an A2A task stays with the agent that created it.
+An adapter turns its protocol into neutral terms. Requests become the content-free request view that policy and routing consume ([SPEC-0001](../request-routing/spec.md)). Response frames become effects that say when the first content arrives ([ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-first-content-byte.md)). A backend's MCP tool listing becomes a capability constraint on MCP tool calls, not a mere label, and an A2A task stays with the agent that created it.
 
 ## Requirements
 
@@ -182,22 +182,22 @@ When a backend reports token usage (a `usage` chunk in a streaming response, or 
 
 ### Requirement: MCP Tool Listing as Capability Constraint
 
-The MCP adapter MUST list a backend's tools over Streamable HTTP using `rmcp` in the client role (`rmcp` implements MCP revision `2026-07-28` and is compatible with `2025-11-25`), and MUST expose the resulting tool names as a capability constraint that routing consumes: a backend known to lack a tool the request defines is not eligible, whichever router is configured ([SPEC-0001](../request-routing/spec.md)). A backend with no MCP server configured has no listing; its tool constraint is unknown, never empty, and it stays eligible. The tool listing MUST be fetched with a bounded timeout and cached per backend; a failed listing MUST NOT take the backend out of rotation by itself, but MUST be recorded so routing can account for it.
+The MCP adapter MUST list a backend's tools over Streamable HTTP using `rmcp` in the client role (`rmcp` implements MCP revision `2026-07-28` and is compatible with `2025-11-25`), and MUST expose the resulting tool names as a capability constraint that routing consumes: a backend known to lack the tool that a `tools/call` names is not eligible, whichever router is configured ([SPEC-0001](../request-routing/spec.md)). The constraint MUST apply to MCP tool calls only. The `tools` of a chat request are functions that the client runs, so they MUST NOT be compared with a listing. The tool listing MUST be fetched with a bounded timeout and cached per backend; a failed listing MUST NOT take the backend out of rotation by itself, but MUST be recorded so routing can account for it.
 
 #### Scenario: Backend lists tools
 
 - **WHEN** switchman connects to an MCP-capable backend and lists its tools
-- **THEN** the backend's capability constraint contains the listed tool names, and a later request defining those tools can route to the backend
+- **THEN** the backend's capability constraint contains the listed tool names, and a later call to one of those tools can route to the backend
 
 #### Scenario: Listing fails
 
 - **WHEN** the tool listing for a backend fails within its timeout
 - **THEN** the failure is recorded, the backend stays eligible, and routing sees that its tool constraint is unknown rather than empty
 
-#### Scenario: Backend without an MCP server
+#### Scenario: Chat request that defines tools
 
-- **WHEN** a request defines a tool and a backend is a plain model server with no MCP server configured
-- **THEN** its tool constraint is unknown and the backend stays eligible
+- **WHEN** a chat request defines the tool `bash` and no tool listing contains it
+- **THEN** the chat backends stay eligible, and policy still sees `bash` in the request view
 
 ### Requirement: A2A Traffic
 
