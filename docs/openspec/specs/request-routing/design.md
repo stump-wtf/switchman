@@ -57,8 +57,8 @@ reason for each one left out. The router then gets a snapshot of the eligible on
 
 **Rationale**: exactly one router runs per request. A capability check inside the
 capability match router would be missing from the other four, while
-[ADR-0008](../../../adrs/ADR-0008-speak-the-internals-of-chat-mcp-and-a2a.md) says a
-backend that lacks a required tool is never a candidate. The same holds for availability.
+[ADR-0008](../../../adrs/ADR-0008-speak-the-internals-of-chat-mcp-and-a2a.md) says an MCP
+backend that lacks the called tool is never a candidate. The same holds for availability.
 Giving the router only eligible backends makes the rule structural.
 
 Policy has to come first for balancing to work. In a model of 32 simultaneous requests
@@ -70,8 +70,11 @@ backend moved to the same next one.
 **Alternatives considered**:
 - Policy edits the routed list: rejected, see the measurement above and
   [SPEC-0002](../policy-evaluation/design.md).
-- Treating an unknown capability as missing: rejected. A plain model server has no tool
-  listing, so every request that defines a tool would lose it.
+- Treating an unknown capability as missing: rejected. One failed listing would take an MCP
+  backend out for every tool call.
+- Comparing the tools of a chat request with tool listings: rejected. The client runs the
+  tools it defines, while a listing names tools the backend's server runs. A coding agent
+  that sends its own tools would be refused by every backend that has a listing.
 - Letting each router check: rejected, five copies of the same rule.
 
 ### Least-latency tries unobserved backends first
@@ -274,7 +277,6 @@ Greenfield; nothing to migrate.
 ## Open Questions
 
 - Should a `503` or `429` to a request that is not safe to repeat allow failover? Usually the backend did nothing, but the status does not prove it. Today it goes to the client.
-- Which tools should eligibility compare? `tools` in a chat request names functions the client runs, while an MCP listing names tools the backend's server runs. As [ADR-0008](../../../adrs/ADR-0008-speak-the-internals-of-chat-mcp-and-a2a.md) and this specification stand, a coding agent that sends its own tools is refused by every backend that has a listing. Backends without a listing are not affected.
 - Defaults for the attempt timeout, retries per candidate and in-flight cap: the configuration specification ([SPEC-0006](../configuration/spec.md)) owns the keys; this specification fixes only that they exist.
 - What should a cost weight represent by default for local backends, which have no monetary price? The operator sets it today; the OpenTelemetry attempt traces may later suggest it.
 - Is a client-supplied `traceparent` trusted or always replaced? Belongs to [SPEC-0004](../decision-tracing/spec.md).

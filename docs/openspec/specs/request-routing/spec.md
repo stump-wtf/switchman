@@ -36,26 +36,34 @@ Before the router runs, the core SHALL leave out every configured backend that:
 - is not the backend that holds the task or context the request belongs to, reason `affinity`;
 - policy does not permit ([SPEC-0002](../policy-evaluation/spec.md)), reason `policy`;
 - the snapshot reports unavailable, reason `unavailable`;
-- is known to lack a tool the request defines or calls, reason `missing_tool`;
+- is known to lack the tool that an MCP tool call names, reason `missing_tool`;
 - is known to have a context shorter than the request's token estimate, reason `context_length`.
 
 This SHALL apply whichever router is configured, and the router SHALL receive only the
-backends that remain. An unknown capability MUST NOT make a backend ineligible: a backend
-without a tool listing, or whose listing failed, has unknown tools. Every backend left
-out SHALL be recorded on the trace with its reason.
+backends that remain. An unknown capability MUST NOT make a backend ineligible: an MCP
+backend whose tool listing failed has unknown tools. Every backend left out SHALL be
+recorded on the trace with its reason.
+
+The tools that a chat request defines run on the client. They MUST NOT be compared with a
+tool listing and MUST NOT make a backend ineligible.
 
 When no backend remains, the candidate list is empty, and the request SHALL end in `Done`
 with a terminal error that names each backend and its reason. No attempt is made.
 
 #### Scenario: An idle backend that lacks the tool
 
-- **WHEN** least-in-flight is configured, the request names a tool, `a` is idle but its tool listing lacks that tool, and `b` lists it and has two requests in flight
+- **WHEN** least-in-flight is configured, an MCP client calls a tool, `a` is idle but its tool listing lacks that tool, and `b` lists it and has two requests in flight
 - **THEN** the candidate list is `[b]` and the trace records `a` with reason `missing_tool`
 
 #### Scenario: A backend without a tool listing
 
-- **WHEN** the request names a tool and `a` is a plain model server that has no tool listing
+- **WHEN** an MCP client calls a tool and the tool listing of `a` could not be fetched
 - **THEN** `a` stays eligible
+
+#### Scenario: A coding agent brings its own tools
+
+- **WHEN** a chat request defines the tools `bash` and `read_file`, and no backend lists either
+- **THEN** no backend is left out because of them
 
 #### Scenario: A backend whose breaker is open
 
@@ -104,7 +112,7 @@ The binary SHALL ship five built-in routers, exactly one of which is used per re
 - **static priority**: candidates in configured order.
 - **least-latency (EWMA)**: backends without observations first, then the others in ascending order of the exponentially weighted moving average of latency held in the snapshot. Only an attempt that commits is an observation.
 - **least-in-flight**: candidates in ascending order of the in-flight count in the snapshot.
-- **capability match**: backends known to serve the requested tools and context length first, then backends whose capability is unknown.
+- **capability match**: backends known to have what the request needs first, then backends whose capability is unknown. What it needs is the context length and, for an MCP tool call, the tool.
 - **cost-aware**: candidates in ascending order of the cost weight configured for each backend. The weight is whatever the operator assigns it to mean, such as VRAM occupied or tokens per second.
 
 Every router SHALL resolve ties in static priority order. When no router is named, static
@@ -127,7 +135,7 @@ priority SHALL be used.
 
 #### Scenario: Capability match prefers a known backend
 
-- **WHEN** the request names a tool, `a` has no tool listing and `b` lists the tool
+- **WHEN** an MCP client calls a tool, the tool listing of `a` could not be fetched and `b` lists the tool
 - **THEN** the capability match router returns `[b, a]`
 
 #### Scenario: Cost-aware orders by weight
