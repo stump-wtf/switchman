@@ -19,6 +19,8 @@ message. Where is the line, and what may happen on each side of it?
 
 * A response the client received must be one backend's response, unmodified.
 * Duplicate tool calls or a truncated prefix are worse than a visible error.
+* A message to an agent or a call to a tool must not run twice because switchman tried
+  again.
 * Local backends fail often enough (model loading, OOM) that failover before any
   output is essential.
 * The rule must be simple enough to state as an invariant in the decision core.
@@ -42,7 +44,8 @@ The request's upstream progress is one of four states:
 
 * `Routing`: no backend chosen yet.
 * `Attempting(n)`: trying candidate `n`; nothing forwarded to the client.
-* `Committed(backend)`: the first content byte from `backend` has been forwarded.
+* `Committed(backend)`: the first content byte from `backend` has been forwarded, or a
+  request that is not safe to repeat has been sent to it.
 * `Done`: the response is finished or the request has failed.
 
 Failover (move to the next candidate, or give up) is legal only in `Attempting`.
@@ -78,6 +81,18 @@ order at commit and discarded on failover. The client therefore never receives a
 role frame from a backend that is then abandoned, and a request that exhausts its
 candidates can still return an HTTP error status.
 
+### Requests that are not safe to repeat
+
+A chat completion can run twice without harm. An A2A message or an MCP tool call cannot:
+when the connection breaks, the backend may already have done the work. For such a request
+commit comes earlier, when switchman starts to send it on an established connection. A
+backend that cannot be connected to is still passed over. Every later failure goes to the
+client, which alone can decide whether to try again. The protocol adapter says which
+requests are safe to repeat (ADR-0008).
+
+The states, the invariant and its proof stay as they are. Only the event that causes commit
+arrives sooner.
+
 ### Consequences
 
 * Good, because the invariant is one sentence and checkable in the core.
@@ -86,6 +101,8 @@ candidates can still return an HTTP error status.
   of a transparent retry.
 * Bad, because the client sees no bytes, not even keepalives, until the first
   content delta. Its idle timeout has to cover model loading and a long prefill.
+* Bad, because an agent or tool server that accepts the connection and then fails is not
+  failed over, even if it did nothing.
 * Neutral, because role and keepalive frames are still parsed; the protocol
   adapter must classify frames (ADR-0008).
 
@@ -147,6 +164,7 @@ stateDiagram-v2
     Attempting --> Attempting: failure or timeout before content, retry or next candidate
     Attempting --> Attempting: breaker open, skip to next candidate
     Attempting --> Committed: first content or tool-call delta from backend
+    Attempting --> Committed: sending starts, request not safe to repeat
     Attempting --> Done: last candidate out of retries or skipped
     Attempting --> Done: upstream finished without any content
     Committed --> Done: stream finished
