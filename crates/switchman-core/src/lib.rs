@@ -30,9 +30,14 @@ verus! {
 /// `start` and `step` are total: no preconditions and no panic, so the
 /// unverified shell can call them with whatever it has. An event the state
 /// does not allow yields `None` rather than a changed state. A well-formed
-/// state (see `wf`) always accepts an event; `Routing` and `Done` accept
-/// none. Each `exec` function is specified by a `spec` twin, and every proof
-/// is stated over the twins.
+/// `Attempting` state (see `wf`) accepts every event, `Committed` accepts all
+/// but `Skipped`, and `Routing` and `Done` accept none. Each `exec` function
+/// is specified by a `spec` twin, and every proof is stated over the twins.
+///
+/// Landing in `Attempting` means that an attempt is due, not that one started:
+/// the shell reads the circuit breaker first and reports an open one as
+/// `Skipped`. Attempts are therefore counted by the events that report their
+/// result; see `attempts_started`.
 ///
 /// @joestump-agent 12/25/2026 - `BackendId` is an index into the candidate
 ///   list rather than a copied string: equality is then structural and the
@@ -45,6 +50,12 @@ verus! {
 ///   `lemma_request_attempts_bounded` now cover a whole request from
 ///   `start`. Also corrected the entry above: `BackendId` indexes the
 ///   configured backends, not the candidate list.
+///
+/// @joestump 12/25/2026 - Added `Skipped` for a circuit breaker that opens
+///   after routing. `attempts_started` used to count every landing in
+///   `Attempting`, which would have counted a skipped candidate; it now counts
+///   results. `attempts_made` was a position rather than a count once a skip
+///   can jump ahead, so it became `slots_passed`.
 pub mod failover {
     // Only the specs and proofs need the prelude, and they are erased in a
     // normal build.
@@ -75,12 +86,17 @@ pub mod failover {
         FirstContent,
         /// The upstream finished the response.
         Completed,
+        /// The candidate's circuit breaker was open when the attempt would
+        /// have started, so none was made. The shell reports this instead of
+        /// starting an attempt, never for one that is already running: the
+        /// machine cannot tell the two apart.
+        Skipped,
     }
 
     /// How a request ended.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Outcome {
-        /// Every candidate failed within its retry budget.
+        /// Every candidate used up its retry budget or was skipped.
         Exhausted,
         /// The committed backend finished the response.
         Completed { backend: BackendId },
@@ -92,10 +108,11 @@ pub mod failover {
     /// The four states of the failover machine.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum FailoverState {
-        /// No attempt has started.
+        /// No candidate has been chosen yet.
         Routing,
-        /// Trying candidate `index`; `remaining_retries` counts the retries
-        /// left for this candidate before moving on to the next.
+        /// An attempt on candidate `index` is due or under way;
+        /// `remaining_retries` counts the retries left for this candidate
+        /// before moving on to the next.
         Attempting { index: usize, remaining_retries: usize },
         /// The first content byte was forwarded from `backend`.
         Committed { backend: BackendId },
@@ -104,8 +121,7 @@ pub mod failover {
     }
 
     /// A state the machine can be in for this candidate list: an attempt
-    /// points at a real candidate and has not spent more retries than
-    /// allowed.
+    /// points at a real candidate and has no more retries left than allowed.
     pub open spec fn wf(candidates: Seq<Candidate>, retries_per_candidate: usize, state: FailoverState) -> bool {
         match state {
             FailoverState::Routing => true,
@@ -127,8 +143,8 @@ pub mod failover {
     }
 
     /// One transition. `None` means the event is not legal in this state
-    /// (`Routing`, `Done`, or an attempt whose index is out of bounds) and
-    /// the state stays as it is.
+    /// (`Routing`, `Done`, `Skipped` in `Committed`, or an attempt whose index
+    /// is out of bounds) and the state stays as it is.
     pub open spec fn step_spec(candidates: Seq<Candidate>, retries_per_candidate: usize, state: FailoverState, event: Event) -> Option<FailoverState> {
         match state {
             FailoverState::Routing => None,
@@ -158,6 +174,18 @@ pub mod failover {
                         Event::Completed => Some(FailoverState::Done {
                             outcome: Outcome::Completed { backend: candidates[index as int].backend },
                         }),
+                        // An open breaker concerns the candidate, so its
+                        // remaining retries are given up with it.
+                        Event::Skipped => {
+                            if index + 1 < candidates.len() {
+                                Some(FailoverState::Attempting {
+                                    index: (index + 1) as usize,
+                                    remaining_retries: retries_per_candidate,
+                                })
+                            } else {
+                                Some(FailoverState::Done { outcome: Outcome::Exhausted })
+                            }
+                        }
                     }
                 }
             }
@@ -171,6 +199,8 @@ pub mod failover {
                 Event::Completed => Some(FailoverState::Done {
                     outcome: Outcome::Completed { backend },
                 }),
+                // The attempt that committed is running, so none is due.
+                Event::Skipped => None,
             },
             FailoverState::Done { outcome } => None,
         }
@@ -193,10 +223,13 @@ pub mod failover {
         }
     }
 
-    /// Attempts that failed before the current one in an `Attempting` state,
-    /// so the current attempt is number `attempts_made + 1`. It is 0 for the
-    /// other states, where it is not meaningful.
-    pub open spec fn attempts_made(candidates: Seq<Candidate>, retries_per_candidate: usize, state: FailoverState) -> int {
+    /// How far an `Attempting` state is through the plan of candidates times
+    /// (retries plus one) attempt slots: all slots of the candidates before it
+    /// and the ones this candidate has used. A failed attempt moves on by one
+    /// slot; a skip gives up every slot the candidate has left. It is thus at
+    /// least the number of attempts made so far, and equal to it when nothing
+    /// was skipped. It is 0 for the other states, where it is not meaningful.
+    pub open spec fn slots_passed(candidates: Seq<Candidate>, retries_per_candidate: usize, state: FailoverState) -> int {
         match state {
             FailoverState::Attempting { index, remaining_retries } => index as int * (retries_per_candidate as int + 1)
                 + (retries_per_candidate as int - remaining_retries as int),
@@ -204,8 +237,8 @@ pub mod failover {
         }
     }
 
-    /// The most attempts any request can start: one try plus `retries`
-    /// retries for each candidate.
+    /// The most attempts any request can start, and the number of slots in
+    /// the plan: one try plus `retries` retries for each candidate.
     pub open spec fn attempt_limit(candidates: Seq<Candidate>, retries_per_candidate: usize) -> int {
         candidates.len() as int * (retries_per_candidate as int + 1)
     }
@@ -222,9 +255,13 @@ pub mod failover {
         }
     }
 
-    /// How many attempts a sequence of events starts from `state`, not
-    /// counting one already under way. Every step that lands in `Attempting`
-    /// is one new upstream attempt.
+    /// How many attempts `events` reports a result for, starting from `state`.
+    /// Landing in `Attempting` does not count, because the shell may answer it
+    /// with `Skipped` instead of an attempt. While attempting, every other
+    /// event is the result of exactly one attempt: it failed, produced content
+    /// or completed. Events after the commit belong to an attempt that is
+    /// already counted. An attempt still running after the last event is not
+    /// counted here; see `attempts_pending`.
     pub open spec fn attempts_started(candidates: Seq<Candidate>, retries_per_candidate: usize, state: FailoverState, events: Seq<Event>) -> int
         decreases events.len(),
     {
@@ -232,15 +269,27 @@ pub mod failover {
             0
         } else {
             let next = step_spec(candidates, retries_per_candidate, state, events[0]);
-            let entered: int = match next {
-                Some(FailoverState::Attempting { .. }) => 1,
-                _ => 0,
+            let counted: int = if state is Attempting && next is Some && events[0] !is Skipped {
+                1
+            } else {
+                0
             };
             let state = match next {
                 Some(next) => next,
                 None => state,
             };
-            entered + attempts_started(candidates, retries_per_candidate, state, events.skip(1))
+            counted + attempts_started(candidates, retries_per_candidate, state, events.skip(1))
+        }
+    }
+
+    /// The attempts `state` may have under way: one while `Attempting`, whose
+    /// result no event has reported yet. If the shell is still about to read
+    /// the breaker there is none, so this is an upper bound.
+    pub open spec fn attempts_pending(state: FailoverState) -> int {
+        if state is Attempting {
+            1
+        } else {
+            0
         }
     }
 
@@ -264,9 +313,8 @@ pub mod failover {
         ensures
             next == step_spec(candidates@, retries_per_candidate, *state, event),
             matches!(next, Some(_)) ==> *state !is Routing && *state !is Done,
-            *state !is Routing
-                && *state !is Done
-                && wf(candidates@, retries_per_candidate, *state) ==> matches!(next, Some(_)),
+            *state is Attempting && wf(candidates@, retries_per_candidate, *state) ==> matches!(next, Some(_)),
+            *state is Committed ==> (matches!(next, Some(_)) <==> event !is Skipped),
             matches!(next, Some(_)) ==> wf(candidates@, retries_per_candidate, *state) ==> wf(
                 candidates@,
                 retries_per_candidate,
@@ -300,6 +348,16 @@ pub mod failover {
                         Event::Completed => Some(FailoverState::Done {
                             outcome: Outcome::Completed { backend },
                         }),
+                        Event::Skipped => {
+                            if index + 1 < candidates.len() {
+                                Some(FailoverState::Attempting {
+                                    index: index + 1,
+                                    remaining_retries: retries_per_candidate,
+                                })
+                            } else {
+                                Some(FailoverState::Done { outcome: Outcome::Exhausted })
+                            }
+                        }
                     }
                 }
             }
@@ -307,6 +365,7 @@ pub mod failover {
                 Event::UpstreamError => Some(FailoverState::Done { outcome: Outcome::Errored { backend } }),
                 Event::FirstContent => Some(*state),
                 Event::Completed => Some(FailoverState::Done { outcome: Outcome::Completed { backend } }),
+                Event::Skipped => None,
             },
             FailoverState::Done { .. } => None,
         }
@@ -328,12 +387,12 @@ pub mod failover {
         if requested < cap { requested } else { cap }
     }
 
-    /// Every event is legal in a well-formed, non-terminal state.
+    /// A well-formed attempt accepts every event, and a committed request
+    /// accepts every event but `Skipped`.
     pub proof fn lemma_step_total(candidates: Seq<Candidate>, retries_per_candidate: usize, state: FailoverState, event: Event)
         requires
             wf(candidates, retries_per_candidate, state),
-            state !is Routing,
-            state !is Done,
+            state is Attempting || state is Committed && event !is Skipped,
         ensures
             matches!(step_spec(candidates, retries_per_candidate, state, event), Some(_)),
     {
@@ -576,6 +635,96 @@ pub mod failover {
         assert(served_by(run(candidates, retries_per_candidate, committed, rest.take(rest.len() as int)), backend));
     }
 
+    /// A skip gives up on the candidate at once, whatever retries it has left.
+    /// The next candidate starts with a full budget; after the last one the
+    /// request is exhausted.
+    pub proof fn lemma_skip_moves_to_next_candidate(candidates: Seq<Candidate>, retries_per_candidate: usize, state: FailoverState, next: FailoverState)
+        requires
+            candidates.len() <= usize::MAX as int,
+            state is Attempting,
+            step_spec(candidates, retries_per_candidate, state, Event::Skipped) == Some(next),
+        ensures
+            state->index as int + 1 < candidates.len() ==> next is Attempting
+                && next->index as int == state->index as int + 1
+                && next->remaining_retries == retries_per_candidate,
+            state->index as int + 1 == candidates.len() ==> next == (FailoverState::Done {
+                outcome: Outcome::Exhausted,
+            }),
+    {
+    }
+
+    /// `Skipped` is legal only while attempting. A committed request in
+    /// particular refuses it, so a breaker that opens mid-stream changes
+    /// nothing.
+    pub proof fn lemma_skip_refused_outside_attempting(candidates: Seq<Candidate>, retries_per_candidate: usize, state: FailoverState)
+        requires
+            state !is Attempting,
+        ensures
+            step_spec(candidates, retries_per_candidate, state, Event::Skipped) is None,
+    {
+    }
+
+    /// While attempting, a skip counts as no attempt and any other event as
+    /// exactly one. This pins `attempts_started` down from both sides: the
+    /// bound below would also hold for a count that is too low.
+    pub proof fn lemma_only_a_result_counts_as_an_attempt(candidates: Seq<Candidate>, retries_per_candidate: usize, state: FailoverState, event: Event)
+        requires
+            wf(candidates, retries_per_candidate, state),
+            state is Attempting,
+        ensures
+            attempts_started(candidates, retries_per_candidate, state, seq![event]) == if event is Skipped {
+                0int
+            } else {
+                1int
+            },
+    {
+        lemma_step_total(candidates, retries_per_candidate, state, event);
+        assert(seq![event].skip(1) =~= Seq::empty());
+        reveal_with_fuel(attempts_started, 2);
+    }
+
+    /// From an attempt, one skip for each candidate left exhausts the request
+    /// without an attempt. Further skips change nothing.
+    proof fn lemma_skips_exhaust(candidates: Seq<Candidate>, retries_per_candidate: usize, state: FailoverState, events: Seq<Event>)
+        requires
+            wf(candidates, retries_per_candidate, state),
+            candidates.len() <= usize::MAX as int,
+            state is Attempting && state->index as int + events.len() >= candidates.len() || state == (FailoverState::Done {
+                outcome: Outcome::Exhausted,
+            }),
+            forall|i: int| 0 <= i < events.len() ==> #[trigger] events[i] is Skipped,
+        ensures
+            run(candidates, retries_per_candidate, state, events) == (FailoverState::Done { outcome: Outcome::Exhausted }),
+            attempts_started(candidates, retries_per_candidate, state, events) == 0,
+        decreases events.len(),
+    {
+        if events.len() > 0 {
+            assert(events[0] is Skipped);
+            let next = match step_spec(candidates, retries_per_candidate, state, events[0]) {
+                Some(next) => next,
+                None => state,
+            };
+            lemma_skips_exhaust(candidates, retries_per_candidate, next, events.skip(1));
+        }
+    }
+
+    /// When the breaker of every candidate is open the request ends exhausted
+    /// and no attempt was made.
+    pub proof fn lemma_all_skipped_makes_no_attempt(candidates: Seq<Candidate>, retries_per_candidate: usize, events: Seq<Event>)
+        requires
+            candidates.len() <= usize::MAX as int,
+            events.len() >= candidates.len(),
+            forall|i: int| 0 <= i < events.len() ==> #[trigger] events[i] is Skipped,
+        ensures
+            ({
+                let start = start_spec(candidates, retries_per_candidate);
+                run(candidates, retries_per_candidate, start, events) == (FailoverState::Done { outcome: Outcome::Exhausted })
+                    && attempts_started(candidates, retries_per_candidate, start, events) == 0
+            }),
+    {
+        lemma_skips_exhaust(candidates, retries_per_candidate, start_spec(candidates, retries_per_candidate), events);
+    }
+
     /// A failed attempt either spends one retry of the same candidate or
     /// moves on to the next candidate. The retry counter only ever goes
     /// down and never wraps.
@@ -630,13 +779,14 @@ pub mod failover {
         }
     }
 
-    /// No well-formed attempt can reach the attempt limit.
-    pub proof fn lemma_attempts_within_limit(candidates: Seq<Candidate>, retries_per_candidate: usize, state: FailoverState)
+    /// No well-formed attempt has passed every slot, so there is always one
+    /// left for it.
+    pub proof fn lemma_slots_within_limit(candidates: Seq<Candidate>, retries_per_candidate: usize, state: FailoverState)
         requires
             wf(candidates, retries_per_candidate, state),
             state is Attempting,
         ensures
-            attempts_made(candidates, retries_per_candidate, state) < attempt_limit(candidates, retries_per_candidate),
+            slots_passed(candidates, retries_per_candidate, state) < attempt_limit(candidates, retries_per_candidate),
     {
         use vstd::arithmetic::mul::{lemma_mul_basics, lemma_mul_inequality, lemma_mul_is_distributive_add_other_way};
         let index = state->index as int;
@@ -645,7 +795,7 @@ pub mod failover {
         let n = candidates.len() as int;
         assert(index < n);
         assert(0 <= spent <= per_candidate - 1);
-        assert(attempts_made(candidates, retries_per_candidate, state) == index * per_candidate + spent);
+        assert(slots_passed(candidates, retries_per_candidate, state) == index * per_candidate + spent);
         assert(attempt_limit(candidates, retries_per_candidate) == n * per_candidate);
         lemma_mul_is_distributive_add_other_way(per_candidate, index, 1);
         lemma_mul_basics(per_candidate);
@@ -655,16 +805,17 @@ pub mod failover {
         assert(index * per_candidate + spent < (index + 1) * per_candidate);
     }
 
-    /// Each failed attempt starts a new attempt, so the count of attempts
-    /// made grows and stays below candidates times (retries plus one).
-    pub proof fn lemma_attempts_bounded(candidates: Seq<Candidate>, retries_per_candidate: usize, state: FailoverState, next: FailoverState)
+    /// Every event that leads to another attempt, a failure or a skip, uses
+    /// up at least one slot, and the slots never run past candidates times
+    /// (retries plus one).
+    pub proof fn lemma_slots_increase(candidates: Seq<Candidate>, retries_per_candidate: usize, state: FailoverState, event: Event, next: FailoverState)
         requires
             wf(candidates, retries_per_candidate, state),
             candidates.len() <= usize::MAX as int,
             state is Attempting,
-            step_spec(candidates, retries_per_candidate, state, Event::UpstreamError) == Some(next),
+            step_spec(candidates, retries_per_candidate, state, event) == Some(next),
         ensures
-            next is Attempting ==> attempts_made(candidates, retries_per_candidate, state) < attempts_made(
+            next is Attempting ==> slots_passed(candidates, retries_per_candidate, state) < slots_passed(
                 candidates,
                 retries_per_candidate,
                 next,
@@ -677,19 +828,25 @@ pub mod failover {
         let n = candidates.len() as int;
         assert(index < n);
         assert(index + 1 <= n);
-        assert(attempts_made(candidates, retries_per_candidate, state) == index * per_candidate + spent);
+        assert(slots_passed(candidates, retries_per_candidate, state) == index * per_candidate + spent);
         if next is Attempting {
-            lemma_attempts_within_limit(candidates, retries_per_candidate, next);
-            lemma_retry_budget_decreases(candidates, retries_per_candidate, state, next);
-            if state->remaining_retries > 0 {
+            lemma_slots_within_limit(candidates, retries_per_candidate, next);
+            assert(event is UpstreamError || event is Skipped);
+            if event is Skipped {
+                lemma_skip_moves_to_next_candidate(candidates, retries_per_candidate, state, next);
+            } else {
+                lemma_retry_budget_decreases(candidates, retries_per_candidate, state, next);
+            }
+            if event is UpstreamError && state->remaining_retries > 0 {
                 assert(next->index as int == index);
                 assert(next->remaining_retries as int == state->remaining_retries as int - 1);
-                assert(attempts_made(candidates, retries_per_candidate, next) == index * per_candidate + spent + 1);
+                assert(slots_passed(candidates, retries_per_candidate, next) == index * per_candidate + spent + 1);
             } else {
-                assert(spent == per_candidate - 1);
+                // A skip may leave retries unspent, a failure may not.
+                assert(spent <= per_candidate - 1);
                 assert(next->index as int == index + 1);
                 assert(next->remaining_retries as int == retries_per_candidate as int);
-                assert(attempts_made(candidates, retries_per_candidate, next) == (index + 1) * per_candidate);
+                assert(slots_passed(candidates, retries_per_candidate, next) == (index + 1) * per_candidate);
                 lemma_mul_is_distributive_add_other_way(per_candidate, index, 1);
                 lemma_mul_basics(per_candidate);
                 assert((index + 1) * per_candidate == index * per_candidate + per_candidate);
@@ -697,24 +854,29 @@ pub mod failover {
         }
     }
 
-    /// From any well-formed state, the attempts still to be started fit in
-    /// what is left of the limit, whatever events arrive.
+    /// From any well-formed state, the attempts that `events` reports and the
+    /// one that may be under way afterwards fit in the slots that are left,
+    /// whatever the events are.
     proof fn lemma_attempts_started_bounded(candidates: Seq<Candidate>, retries_per_candidate: usize, state: FailoverState, events: Seq<Event>)
         requires
             wf(candidates, retries_per_candidate, state),
             candidates.len() <= usize::MAX as int,
         ensures
-            state is Attempting ==> attempts_made(candidates, retries_per_candidate, state) + 1 + attempts_started(
+            state is Attempting ==> slots_passed(candidates, retries_per_candidate, state) + attempts_started(
                 candidates,
                 retries_per_candidate,
                 state,
                 events,
-            ) <= attempt_limit(candidates, retries_per_candidate),
-            state !is Attempting ==> attempts_started(candidates, retries_per_candidate, state, events) == 0,
+            ) + attempts_pending(run(candidates, retries_per_candidate, state, events)) <= attempt_limit(
+                candidates,
+                retries_per_candidate,
+            ),
+            state !is Attempting ==> attempts_started(candidates, retries_per_candidate, state, events) == 0
+                && attempts_pending(run(candidates, retries_per_candidate, state, events)) == 0,
         decreases events.len(),
     {
         if state is Attempting {
-            lemma_attempts_within_limit(candidates, retries_per_candidate, state);
+            lemma_slots_within_limit(candidates, retries_per_candidate, state);
         }
         if events.len() > 0 {
             let event = events[0];
@@ -723,8 +885,8 @@ pub mod failover {
                     lemma_step_wf(candidates, retries_per_candidate, state, event, next);
                     lemma_attempts_started_bounded(candidates, retries_per_candidate, next, events.skip(1));
                     if next is Attempting {
-                        assert(state is Attempting && event is UpstreamError);
-                        lemma_attempts_bounded(candidates, retries_per_candidate, state, next);
+                        assert(state is Attempting);
+                        lemma_slots_increase(candidates, retries_per_candidate, state, event, next);
                     }
                 }
                 None => {
@@ -734,8 +896,8 @@ pub mod failover {
         }
     }
 
-    /// The bound for a whole request: whatever events arrive, the first
-    /// attempt plus every later one is at most candidates times (retries
+    /// The bound for a whole request: after any events, the attempts made plus
+    /// the one that may be under way are at most candidates times (retries
     /// plus one).
     pub proof fn lemma_request_attempts_bounded(candidates: Seq<Candidate>, retries_per_candidate: usize, events: Seq<Event>)
         requires
@@ -743,22 +905,18 @@ pub mod failover {
         ensures
             ({
                 let start = start_spec(candidates, retries_per_candidate);
-                let first: int = if start is Attempting { 1 } else { 0 };
-                first + attempts_started(candidates, retries_per_candidate, start, events) <= attempt_limit(
-                    candidates,
-                    retries_per_candidate,
-                )
+                attempts_started(candidates, retries_per_candidate, start, events) + attempts_pending(
+                    run(candidates, retries_per_candidate, start, events),
+                ) <= attempt_limit(candidates, retries_per_candidate)
             }),
     {
         let start = start_spec(candidates, retries_per_candidate);
         lemma_attempts_started_bounded(candidates, retries_per_candidate, start, events);
+        vstd::arithmetic::mul::lemma_mul_basics(retries_per_candidate as int + 1);
         if start is Attempting {
-            assert(attempts_made(candidates, retries_per_candidate, start) == 0) by {
-                vstd::arithmetic::mul::lemma_mul_basics(retries_per_candidate as int + 1);
-            };
+            assert(slots_passed(candidates, retries_per_candidate, start) == 0);
         } else {
             assert(candidates.len() == 0);
-            vstd::arithmetic::mul::lemma_mul_basics(retries_per_candidate as int + 1);
         }
     }
 
@@ -934,6 +1092,117 @@ mod tests {
                 }
             })
         );
+    }
+
+    /// Drives the machine the way the shell will: when an attempt is due it
+    /// reads the breaker, reports an open one as `Skipped`, and otherwise makes
+    /// an attempt, which here always fails. `breaker_open` gets the candidate
+    /// and the number of attempts so far. Returns the candidates attempted, in
+    /// order, and the final state.
+    fn fail_every_attempt(
+        candidate_count: usize,
+        retries: usize,
+        breaker_open: impl Fn(usize, usize) -> bool,
+    ) -> (Vec<usize>, FailoverState) {
+        let cands = candidates(candidate_count);
+        let mut attempted = Vec::new();
+        let mut state = super::failover::start(&cands, retries);
+        while let FailoverState::Attempting { index, .. } = state {
+            let event = if breaker_open(index, attempted.len()) {
+                Event::Skipped
+            } else {
+                attempted.push(index);
+                Event::UpstreamError
+            };
+            state = super::failover::step(&cands, retries, &state, event)
+                .expect("event should be legal");
+        }
+        (attempted, state)
+    }
+
+    const EXHAUSTED: FailoverState = FailoverState::Done {
+        outcome: Outcome::Exhausted,
+    };
+
+    #[test]
+    fn skip_moves_on_with_a_full_budget_whatever_retries_are_left() {
+        let cands = candidates(2);
+        for remaining_retries in 0..=2 {
+            let state = FailoverState::Attempting {
+                index: 0,
+                remaining_retries,
+            };
+            assert_eq!(
+                super::failover::step(&cands, 2, &state, Event::Skipped),
+                Some(FailoverState::Attempting {
+                    index: 1,
+                    remaining_retries: 2
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn skip_on_the_last_candidate_is_exhausted() {
+        let cands = candidates(2);
+        for remaining_retries in 0..=2 {
+            let state = FailoverState::Attempting {
+                index: 1,
+                remaining_retries,
+            };
+            assert_eq!(
+                super::failover::step(&cands, 2, &state, Event::Skipped),
+                Some(EXHAUSTED)
+            );
+        }
+    }
+
+    #[test]
+    fn all_candidates_skipped_makes_no_attempt() {
+        assert_eq!(fail_every_attempt(3, 1, |_, _| true), (vec![], EXHAUSTED));
+    }
+
+    #[test]
+    fn a_skipped_candidate_costs_the_others_nothing() {
+        // Without a skip: candidates times (retries plus one) attempts.
+        assert_eq!(
+            fail_every_attempt(3, 1, |_, _| false),
+            (vec![0, 0, 1, 1, 2, 2], EXHAUSTED)
+        );
+        // The breaker of candidate 1 opened after the request was routed.
+        assert_eq!(
+            fail_every_attempt(3, 1, |index, _| index == 1),
+            (vec![0, 0, 2, 2], EXHAUSTED)
+        );
+        // The first attempt opened candidate 0's own breaker, so its retry is
+        // given up.
+        assert_eq!(
+            fail_every_attempt(3, 1, |index, attempts| index == 0 && attempts == 1),
+            (vec![0, 1, 1, 2, 2], EXHAUSTED)
+        );
+    }
+
+    #[test]
+    fn skip_is_refused_outside_attempting() {
+        let cands = candidates(2);
+        let backend = BackendId { index: 0 };
+        for state in [
+            FailoverState::Routing,
+            FailoverState::Committed { backend },
+            EXHAUSTED,
+            FailoverState::Done {
+                outcome: Outcome::Completed { backend },
+            },
+            FailoverState::Done {
+                outcome: Outcome::Errored { backend },
+            },
+        ] {
+            assert_eq!(
+                super::failover::step(&cands, 1, &state, Event::Skipped),
+                None,
+                "{state:?}"
+            );
+        }
     }
 
     #[test]

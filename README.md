@@ -68,9 +68,12 @@ Proved, for any sequence of events: `start` and `step` are total (no panic);
 once a request commits to a backend it stays on it, and the outcome names that
 same backend; a request only ever commits to the candidate it is attempting; an
 attempt always points at a real candidate; the number of attempts is bounded by
-candidates times (retries plus one); no event leaves a finished request. Not
+candidates times (retries plus one); skipping a candidate moves on to the next
+one with its full retry budget, counts as no attempt, and is refused once the
+request has committed or finished; no event leaves a finished request. Not
 proved: anything outside `switchman-core`, including the shell that feeds
-events to the machine.
+events to the machine. In particular the shell must report a skip only instead
+of an attempt, never during one.
 
 ## License
 
