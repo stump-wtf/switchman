@@ -4,9 +4,10 @@ A lightweight LLM router for people running local, open-source models in a
 homelab. What LLDAP is to LDAP and PocketID are to Keycloak: one binary and a
 small config file, no database, no admin console.
 
-**Status: pre-alpha.** The repository currently holds the scaffold: a Cargo
-workspace, layered configuration and CI. Routing, policy, classification and
-tracing land in later changes.
+**Status: pre-alpha.** What runs today: layered configuration, a verified
+failover state machine, health and readiness endpoints, JSON logs and a
+Prometheus scrape. Routing, policy, classification, tracing and the proxy
+itself land in later changes, so nothing is proxied yet.
 
 ## What it will do
 
@@ -42,12 +43,81 @@ switchman --check-config
 SWITCHMAN_LISTEN=0.0.0.0:8080 switchman --check-config
 ```
 
+## Running
+
+```sh
+switchman                     # serve on 127.0.0.1:8080
+SWITCHMAN_LISTEN=0.0.0.0:9000 switchman
+```
+
+On the listen address it serves:
+
+| Path | Purpose |
+|---|---|
+| `/healthz` | Liveness: the process is up. |
+| `/readyz` | Readiness: it accepts traffic. |
+| `/metrics` | Prometheus scrape, text format. Off with `SWITCHMAN_METRICS__ENABLED=false`. |
+
+Everything else is a 404. The process stops cleanly on SIGINT or SIGTERM and
+finishes requests already in flight.
+
+### Container
+
+A multi-stage `Dockerfile` builds one static musl binary and puts it in a
+`scratch` image with only the CA bundle, running as an unprivileged user.
+It supports `linux/amd64` and `linux/arm64`.
+
+```sh
+make image            # switchman:dev
+docker run --rm -p 8080:8080 switchman:dev
+```
+
+The image has no shell, so it defines no Docker `HEALTHCHECK`; probe
+`/healthz` over HTTP from your orchestrator. Nothing is pushed to a registry
+yet.
+
+### Logs
+
+One JSON object per line on stdout, nothing else written there, so it drops
+straight into Loki, Vector or anything else that reads JSON. The level is
+`log.level` (`SWITCHMAN_LOG__LEVEL`), default `info`. `RUST_LOG` overrides it
+and takes per-crate directives, such as `RUST_LOG=info,tokio=warn`. Startup
+configuration errors print to stderr as plain text, since logging is not up
+yet.
+
+```json
+{"timestamp":"2026-12-25T18:00:00.123456Z","level":"INFO","message":"request","method":"GET","path":"/metrics","status":"200","duration_ms":0.31,"target":"switchman::server","line_number":65}
+```
+
+The request `path` is the route pattern, never the URL, so logs and metrics
+cannot be filled with unbounded paths.
+
+### Metrics
+
+| Metric | Kind | Labels | Meaning |
+|---|---|---|---|
+| `switchman_build_info` | gauge | `version` | Always 1; carries the version. |
+| `switchman_uptime_seconds` | gauge | | Time since start. |
+| `switchman_http_requests_total` | counter | `method`, `path`, `status` | Requests handled. |
+| `switchman_http_request_duration_seconds` | histogram | `method`, `path` | Request latency, buckets from 1 ms to 120 s. |
+| `process_*` | mixed | | CPU, memory, open file descriptors and threads. |
+
+Routing, policy and upstream metrics arrive with the proxy. Prometheus
+scrape config:
+
+```yaml
+scrape_configs:
+  - job_name: switchman
+    static_configs:
+      - targets: ["switchman:8080"]
+```
+
 ## Layout
 
 | Crate | Role |
 |---|---|
 | `switchman-core` | The decision core: pure, synchronous, no I/O. Written to be proved with Verus. |
-| `switchman` | The binary: CLI, configuration, and later the async server that adapts to the core. |
+| `switchman` | The binary: CLI, configuration, logging, metrics and the async listener, and later the server that adapts to the core. |
 
 ## Development
 
@@ -58,7 +128,10 @@ make check   # lint and test
 make lint    # cargo fmt --check and clippy with warnings denied
 make test    # cargo test
 make verify  # Verus proofs of the failover state machine (see the Makefile)
+make image   # local container image
 ```
+
+The core makes no log or metric calls of its own. The shell that will drive it logs and counts, one event per transition of the failover machine.
 
 CI runs the same targets in a pinned `rust:1.96` image, plus a gitleaks scan.
 The Verus job is advisory until branch protection requires it.

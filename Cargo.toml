@@ -13,6 +13,14 @@ clap = { version = "4", features = ["derive", "env"] }
 figment = { version = "0.10", features = ["env", "toml"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+metrics = "0.24"
+metrics-exporter-prometheus = "0.17"
+metrics-process = "2"
+tower = { version = "0.5", features = ["util"] }
 # Pinned to the Verus release that `make verify` expects: the verifier ships a
 # vstd of the same commit and rejects a mismatch. Bump both together.
 vstd = { git = "https://github.com/verus-lang/verus.git", tag = "release/0.2026.12.20.7c69201" }

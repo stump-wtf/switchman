@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::Path;
 
 use figment::{
     Figment,
@@ -14,6 +14,10 @@ pub struct Config {
     pub listen: String,
     /// Trace export.
     pub otel: Otel,
+    /// Log output.
+    pub log: Log,
+    /// Prometheus metrics.
+    pub metrics: Metrics,
 }
 
 impl Config {
@@ -22,6 +26,13 @@ impl Config {
             listen: "127.0.0.1:8080".to_string(),
             otel: Otel {
                 endpoint: "http://127.0.0.1:4317".to_string(),
+            },
+            log: Log {
+                level: "info".to_string(),
+            },
+            metrics: Metrics {
+                enabled: true,
+                path: "/metrics".to_string(),
             },
         }
     }
@@ -34,6 +45,55 @@ impl Config {
 pub struct Otel {
     /// OTLP endpoint for traces.
     pub endpoint: String,
+}
+
+/// Log output. JSON on stdout at `SWITCHMAN_LOG__LEVEL`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Log {
+    /// Maximum level to emit: `error`, `warn`, `info`, `debug` or `trace`.
+    /// `RUST_LOG` takes per-crate directives and overrides it.
+    pub level: String,
+}
+
+impl Default for Log {
+    fn default() -> Self {
+        Self::with_defaults()
+    }
+}
+
+impl Log {
+    fn with_defaults() -> Self {
+        Self {
+            level: "info".to_string(),
+        }
+    }
+}
+
+/// Prometheus metrics. `SWITCHMAN_METRICS__ENABLED` and
+/// `SWITCHMAN_METRICS__PATH` set them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Metrics {
+    /// Serve the metrics endpoint.
+    pub enabled: bool,
+    /// Path serving the Prometheus text format.
+    pub path: String,
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self::with_defaults()
+    }
+}
+
+impl Metrics {
+    fn with_defaults() -> Self {
+        Self {
+            enabled: true,
+            path: "/metrics".to_string(),
+        }
+    }
 }
 
 /// Environment variable prefix. `listen` is `SWITCHMAN_LISTEN`.
@@ -49,7 +109,7 @@ pub const CONFIG_PATH_ENV: &str = "SWITCHMAN_CONFIG";
 
 /// Resolves configuration in order of increasing precedence: built-in
 /// defaults, the optional config file, then environment variables.
-pub fn load(config_path: Option<&PathBuf>) -> Result<Config, Box<figment::Error>> {
+pub fn load(config_path: Option<&Path>) -> Result<Config, Box<figment::Error>> {
     let figment = Figment::from(Serialized::defaults(Config::with_defaults()));
     let figment = match config_path {
         Some(path) => figment.merge(Toml::file_exact(path)),
@@ -63,6 +123,23 @@ pub fn load(config_path: Option<&PathBuf>) -> Result<Config, Box<figment::Error>
         )
         .extract()
         .map_err(Box::new)
+        .and_then(validate)
+}
+
+/// Rejects settings that parse but cannot be used, so they fail at startup
+/// rather than at the first request.
+fn validate(config: Config) -> Result<Config, Box<figment::Error>> {
+    if config.log.level.parse::<tracing::Level>().is_err() {
+        return Err(figment::Error::from(format!(
+            "log.level: not error, warn, info, debug or trace: {}",
+            config.log.level
+        ))
+        .into());
+    }
+    if !config.metrics.path.starts_with('/') {
+        return Err(figment::Error::from("metrics.path: must start with '/'").into());
+    }
+    Ok(config)
 }
 
 #[cfg(test)]
@@ -129,8 +206,36 @@ mod tests {
 
     #[test]
     fn explicit_missing_file_is_an_error() {
-        let path = PathBuf::from("/nonexistent/switchman.toml");
-        let err = load(Some(&path)).unwrap_err();
+        let path = Path::new("/nonexistent/switchman.toml");
+        let err = load(Some(path)).unwrap_err();
         assert!(err.to_string().contains("switchman.toml"), "{err}");
+    }
+
+    #[test]
+    fn values_are_validated() {
+        for (key, value, expected) in [
+            ("SWITCHMAN_LOG__LEVEL", "not-a-level", "log.level"),
+            ("SWITCHMAN_METRICS__PATH", "metrics", "metrics.path"),
+        ] {
+            let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: no other test touches the environment while the lock is held.
+            unsafe { std::env::set_var(key, value) };
+            let err = load(None).unwrap_err();
+            // SAFETY: same lock, same guarantee.
+            unsafe { std::env::remove_var(key) };
+            let err = err.to_string();
+            assert!(
+                err.contains(expected) && err.contains(value),
+                "{key}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn log_section_defaults() {
+        let config = Config::with_defaults();
+        assert!(config.metrics.enabled);
+        assert_eq!(config.metrics.path, "/metrics");
+        assert_eq!(config.log.level, "info");
     }
 }

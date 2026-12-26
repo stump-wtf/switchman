@@ -1,4 +1,4 @@
-.PHONY: build test lint check verify
+.PHONY: build test lint check verify image
 
 build:
 	cargo build --workspace --locked
@@ -35,3 +35,11 @@ VERUS_TOOLCHAIN := 1.100.1
 
 verify:
 	RUSTUP_TOOLCHAIN=$(VERUS_TOOLCHAIN) cargo verus verify --locked -p switchman-core
+
+# Build the container image locally. CI does not push it yet.
+#
+# @joestump-agent 12/25/2026 - Added with the Dockerfile.
+IMAGE ?= switchman:dev
+
+image:
+	docker build -t $(IMAGE) .

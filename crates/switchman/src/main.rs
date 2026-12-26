@@ -1,9 +1,12 @@
 mod config;
+mod observability;
+mod server;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
+use tracing::info;
 
 #[derive(Parser)]
 #[command(name = "switchman", version, about)]
@@ -19,22 +22,80 @@ struct Cli {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match config::load(cli.config.as_ref()) {
-        Ok(config) => {
-            if cli.check_config {
-                match toml::to_string_pretty(&config) {
-                    Ok(text) => println!("{text}"),
-                    Err(err) => {
-                        eprintln!("switchman: could not render config: {err}");
-                        return ExitCode::FAILURE;
-                    }
-                }
-            }
-            ExitCode::SUCCESS
-        }
+    // Configuration errors go to stderr as plain text: logging is not up
+    // yet, and the message is the thing a person needs at startup.
+    let config = match config::load(cli.config.as_deref()) {
+        Ok(config) => config,
         Err(err) => {
             eprintln!("switchman: invalid configuration\n{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if cli.check_config {
+        match toml::to_string_pretty(&config) {
+            Ok(text) => println!("{text}"),
+            Err(err) => {
+                eprintln!("switchman: could not render config: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if let Err(err) = observability::init_logging(&config.log.level) {
+        eprintln!("switchman: could not start logging: {err}");
+        return ExitCode::FAILURE;
+    }
+    let metrics = match observability::init_metrics() {
+        Ok(metrics) if config.metrics.enabled => Some(metrics),
+        Ok(_) => None,
+        Err(err) => {
+            tracing::error!(error = %err, "could not install the metrics recorder");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            tracing::error!(error = %err, "could not start the async runtime");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(serve(config, metrics)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            tracing::error!(error = %err, "server stopped");
             ExitCode::FAILURE
         }
     }
+}
+
+/// Listens until SIGINT or SIGTERM, then drains in-flight requests.
+async fn serve(
+    config: config::Config,
+    metrics: Option<metrics_exporter_prometheus::PrometheusHandle>,
+) -> std::io::Result<()> {
+    if let Some(handle) = &metrics {
+        observability::spawn_upkeep(handle.clone());
+    }
+    let listener = tokio::net::TcpListener::bind(&config.listen).await?;
+    info!(listen = %listener.local_addr()?.to_string(), "listening");
+    axum::serve(
+        listener,
+        server::router(&config.metrics.path, metrics).into_make_service(),
+    )
+    .with_graceful_shutdown(shutdown())
+    .await
+}
+
+async fn shutdown() {
+    if tokio::signal::ctrl_c().await.is_err() {
+        tracing::error!("cannot listen for shutdown signals; exiting");
+        return;
+    }
+    info!(signal = "SIGINT or SIGTERM", "shutting down");
 }
