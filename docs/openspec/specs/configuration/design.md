@@ -87,7 +87,7 @@ The chain runs once in `main`; the resolved `Config` is the single source of tru
 
 ## Open Questions
 
-- Extending the schema for routing, policy, classifiers and backends, including the attempt timeout, retries per candidate, in-flight cap and the policy and classifier deadlines: how the `routing`, `policy`, `classifiers` and `backends` sections will look (nested tables? arrays of backends? CEL expressions inline or in separate files?) is not decided. The current schema is deliberately minimal (`listen`, `otel.endpoint`) so the extension can be designed against real router behaviour rather than guessed.
+- Extending the schema for routing, policy, classifiers and backends, including the attempt timeout, retries per candidate, in-flight cap, the policy and classifier deadlines, and for each backend its protocol, its agent or MCP server name and its credentials: how the `routing`, `policy`, `classifiers` and `backends` sections will look (nested tables? arrays of backends? CEL expressions inline or in separate files?) is not decided. The current schema is deliberately minimal (`listen`, `otel.endpoint`) so the extension can be designed against real router behaviour rather than guessed.
 - Whether per-setting flags (`--listen`, `--otel-endpoint`, ...) will be added, and which settings deserve them.
 - Whether `--check-config` should also validate values semantically (for example that `otel.endpoint` parses as a URL) beyond figment's type extraction.
 - Whether secrets (`auth.token`, later backend API tokens) may be set in the file, with file-permission guidance, or in the environment only.
