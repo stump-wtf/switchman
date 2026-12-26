@@ -51,7 +51,7 @@ Every piece of code that implements a decision or requirement carries a
 `Governing:` comment naming the ADR and the requirement:
 
 ```rust
-// Governing: ADR-0002, SPEC-0001 REQ "Commit on first content byte"
+// Governing: ADR-0002, SPEC-0001 REQ "Commit on First Content"
 ```
 
 Add one when you implement a requirement, and keep it accurate when you move or

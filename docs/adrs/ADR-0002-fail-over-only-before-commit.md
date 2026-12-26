@@ -5,7 +5,7 @@ decision-makers: [joestump]
 extends: [ADR-0001]
 ---
 
-# ADR-0002: Fail over only before the first content byte
+# ADR-0002: Fail over only before commit
 
 ## Context and Problem Statement
 
@@ -27,14 +27,14 @@ message. Where is the line, and what may happen on each side of it?
 
 ## Considered Options
 
-* Fail over only before the first content byte
+* Fail over only before commit
 * Fail over anywhere, with stream stitching
 * Retry at tool-call boundaries with prefix continuation
 * No failover
 
 ## Decision Outcome
 
-Chosen option: "Fail over only before the first content byte", because it is the
+Chosen option: "Fail over only before commit", because it is the
 only option whose correctness a client can rely on without the router rewriting
 the message.
 
@@ -42,10 +42,10 @@ the message.
 
 The request's upstream progress is one of four states:
 
-* `Routing`: no backend chosen yet.
+* `Routing`: the candidates are not known yet. When they are, the request moves to
+  `Attempting` the first one, or to `Done` if there is none.
 * `Attempting(n)`: trying candidate `n`; nothing forwarded to the client.
-* `Committed(backend)`: the first content byte from `backend` has been forwarded, or a
-  request that is not safe to repeat has been sent to it.
+* `Committed(backend)`: only `backend` may serve the request from here on.
 * `Done`: the response is finished or the request has failed.
 
 Failover (move to the next candidate, or give up) is legal only in `Attempting`.
@@ -68,13 +68,27 @@ after commit, from the backend or the network, is passed through to the client
 (the SSE stream ends with an error event, or the connection drops); the router
 starts no new attempt and selects no new candidate.
 
-### First content byte
+### Commit
 
-Commit happens on the first **content delta or tool-call delta**, not on the
-first SSE frame. A reasoning delta (`reasoning_content` or `reasoning`) is a
-content delta: reasoning models send it before any answer text, and a client that
-has seen one backend's reasoning must not get another backend's answer. Role-only
-frames and keepalive frames do not commit.
+Commit is the moment after which no other backend may serve the request. It has three
+causes, and whichever comes first commits:
+
+| Cause | When | Why no other backend may follow |
+|---|---|---|
+| Content | The first content or tool-call delta arrives, or the first body byte of a successful response that is not streamed | The client must get one backend's response |
+| Answer | The backend answers with an error of its own, such as a JSON-RPC error that rejects the request | The request has been answered |
+| Sending | switchman starts to send a request that is not safe to repeat | The backend may already act on it |
+
+The core sees all three as one event, `Commit`. States, transitions and proofs do not depend
+on the cause. The protocol adapter says what a request, a frame or an error response means
+(ADR-0008), and the cause is recorded on the trace (ADR-0007).
+
+### Content
+
+Content means a **content delta or tool-call delta**, not the first SSE frame. A reasoning
+delta (`reasoning_content` or `reasoning`) is a content delta: reasoning models send it
+before any answer text, and a client that has seen one backend's reasoning must not get
+another backend's answer. Role-only frames and keepalive frames do not commit.
 
 Nothing reaches the client before commit. Pre-commit frames are held, released in
 order at commit and discarded on failover. The client therefore never receives a
@@ -85,13 +99,9 @@ candidates can still return an HTTP error status.
 
 A chat completion can run twice without harm. An A2A message or an MCP tool call cannot:
 when the connection breaks, the backend may already have done the work. For such a request
-commit comes earlier, when switchman starts to send it on an established connection. A
-backend that cannot be connected to is still passed over. Every later failure goes to the
-client, which alone can decide whether to try again. The protocol adapter says which
-requests are safe to repeat (ADR-0008).
-
-The states, the invariant and its proof stay as they are. Only the event that causes commit
-arrives sooner.
+switchman commits when it starts to send on an established connection. A backend that
+cannot be connected to is still passed over. Every later failure goes to the client, which
+alone can decide whether to try again.
 
 ### Consequences
 
@@ -108,8 +118,8 @@ arrives sooner.
 
 ### Confirmation
 
-* The state machine in `switchman-core` is a pure function from (state, event) to
-  (state, action) and carries a Verus specification that no event sequence takes
+* The state machine in `switchman-core` is a pure function from (state, event) to the
+  next state and carries a Verus specification that no event sequence takes
   `Committed(b)` to `Attempting(n)` or `Committed(b')`, and that the outcome of a
   committed request names `b`.
 * SPEC-0001 requires a test for each transition in the diagram below, including
@@ -117,7 +127,7 @@ arrives sooner.
 
 ## Pros and Cons of the Options
 
-### Fail over only before the first content byte
+### Fail over only before commit
 
 * Good, because the output is always one backend's, byte for byte.
 * Good, because the retry budget and breaker are consulted in one place.
@@ -161,10 +171,10 @@ Commit per tool call; between tool calls, retry the remainder.
 stateDiagram-v2
     [*] --> Routing
     Routing --> Attempting: candidates ordered, first candidate
-    Attempting --> Attempting: failure or timeout before content, retry or next candidate
+    Routing --> Done: no candidate
+    Attempting --> Attempting: failure or timeout before commit, retry or next candidate
     Attempting --> Attempting: breaker open, skip to next candidate
-    Attempting --> Committed: first content or tool-call delta from backend
-    Attempting --> Committed: sending starts, request not safe to repeat
+    Attempting --> Committed: first content, the backend's own error answer,<br/>or sending starts and the request is not safe to repeat
     Attempting --> Done: last candidate out of retries or skipped
     Attempting --> Done: upstream finished without any content
     Committed --> Done: stream finished
@@ -175,8 +185,8 @@ stateDiagram-v2
 ## More Information
 
 * The state machine lives in the decision core defined by ADR-0001; the shell
-  feeds it events (frame classified, upstream error) and performs the actions
-  (connect, forward, end).
+  feeds it events (`Commit`, `UpstreamError`, `Completed`, `Skipped`) and acts on the
+  state it lands in (connect, forward, end).
 * ADR-0005: routers return the ordered candidate list this state machine consumes.
 * ADR-0007: each attempt is a span, and the reason each candidate was abandoned
   is a span attribute.
