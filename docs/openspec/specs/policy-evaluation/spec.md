@@ -28,10 +28,25 @@ the deadline.
 ### Requirement: CEL over Request View and Labels
 
 A policy SHALL be written in CEL. Its only inputs SHALL be two bound values: `request`
-(the request view: model, stream flag, tool names, message roles and count, token
-estimate, auth identity, selected headers) and `labels` (the classifier output). The
-policy MAY reference no other request-derived value. Custom functions MUST NOT be
-registered.
+(the request view: protocol, method, model, agent, server, tool, stream flag, tool names,
+message roles and count, token estimate, auth identity, selected headers) and `labels` (the
+classifier output). The policy MAY reference no other request-derived value. Custom
+functions MUST NOT be registered.
+
+`request.protocol` is always set: `chat`, `a2a` or `mcp`. A field that the protocol does not
+have is absent, for example `request.model` on a tool call. An expression that reads it
+without `has()` ends in `error`, so a policy written for chat refuses the other protocols
+until it says what to do with them.
+
+#### Scenario: Allow one tool
+
+- **WHEN** the allow expression is `request.protocol != 'mcp' || request.method != 'tools/call' || request.tool == 'get_weather'` and a client calls the tool `delete_all`
+- **THEN** the outcome is deny and no backend is contacted
+
+#### Scenario: Chat policy meets a tool call
+
+- **WHEN** the allow expression is `request.model == 'qwen'` and an MCP tool call arrives
+- **THEN** the outcome is error and the call is refused
 
 #### Scenario: Deny a large non-streaming request
 
@@ -40,10 +55,11 @@ registered.
 
 ### Requirement: Message Content Never in Scope
 
-The request view type SHALL NOT contain message text, tool definitions' bodies or any
-other content field. Message roles MAY be exposed as a list of strings. Policy
-expressions MUST NOT be able to reach message content by any path. Startup SHALL fail
-when an expression references a variable other than `request` or `labels`.
+The request view type SHALL NOT contain message text, tool definitions' bodies, the
+arguments of a tool call or any other content field. Message roles MAY be exposed as a
+list of strings. Policy expressions MUST NOT be able to reach message content by any path.
+Startup SHALL fail when an expression references a variable other than `request` or
+`labels`.
 
 #### Scenario: Expression names messages
 
