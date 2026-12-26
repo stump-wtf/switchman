@@ -9,7 +9,7 @@ requires: [SPEC-0002, SPEC-0003]
 
 ## Graph Edges
 
-- **Implements:** [ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-first-content-byte.md): fail over only before the first content byte
+- **Implements:** [ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-commit.md): fail over only before commit
 - **Implements:** [ADR-0005](../../../adrs/ADR-0005-pluggable-routing-returns-ordered-candidates.md): pluggable routing returns an ordered candidate list
 - **Requires:** [SPEC-0002](../policy-evaluation/spec.md): policy evaluation decides whether a request proceeds and which backends it may use
 - **Requires:** [SPEC-0003](../classification/spec.md): classification produces the labels that routers and policy read
@@ -110,7 +110,7 @@ holds only the eligible backends, so a router cannot offer any other.
 The binary SHALL ship five built-in routers, exactly one of which is used per request:
 
 - **static priority**: candidates in configured order.
-- **least-latency (EWMA)**: backends without observations first, then the others in ascending order of the exponentially weighted moving average of latency held in the snapshot. Only an attempt that commits is an observation.
+- **least-latency (EWMA)**: backends without observations first, then the others in ascending order of the exponentially weighted moving average of latency held in the snapshot. An observation is the time from the start of an attempt to its first content. An attempt without content is not observed, even if it committed.
 - **least-in-flight**: candidates in ascending order of the in-flight count in the snapshot.
 - **capability match**: backends known to have what the request needs first, then backends whose capability is unknown. What it needs is the context length and, for an MCP tool call, the tool.
 - **cost-aware**: candidates in ascending order of the cost weight configured for each backend. The weight is whatever the operator assigns it to mean, such as VRAM occupied or tokens per second.
@@ -178,8 +178,10 @@ reason: completion, error or client disconnect.
 ### Requirement: Routing States
 
 The state machine SHALL have exactly four states: `Routing`, `Attempting(n)`,
-`Committed(backend)` and `Done`, where `n` indexes the candidate list. A request SHALL
-start in `Routing`; `Done` is terminal. Every transition SHALL be a pure function from
+`Committed(backend)` and `Done`, where `n` indexes the candidate list. A request is in
+`Routing` until its candidates are known. The core's `start` function SHALL then return the
+next state: `Attempting(0)`, or `Done` when the candidate list is empty. No event is accepted
+in `Routing` or in `Done`, which is terminal. Every later transition SHALL be a pure function from
 (state, event) to the next state, and the shell SHALL derive what to do from the state it
 lands in. A retry of the same candidate stays in `Attempting(n)` and is a new attempt.
 
@@ -199,7 +201,7 @@ upstream error or a timeout.
 
 #### Scenario: Failure before commit
 
-- **WHEN** the machine is in `Attempting(0)` with no retries left, the upstream resets before any content byte, and `b` then succeeds
+- **WHEN** the machine is in `Attempting(0)` with no retries left, the upstream resets before commit, and `b` then succeeds
 - **THEN** the next states are `Attempting(1)`, `Committed(b)`, `Done`
 
 #### Scenario: Failure after commit
@@ -207,13 +209,29 @@ upstream error or a timeout.
 - **WHEN** the machine is in `Committed(a)` and the upstream resets mid-stream
 - **THEN** the state goes to `Done`, the backend stays `a` and no other candidate is contacted
 
-### Requirement: Commit on First Content Delta
+### Requirement: Commit Event
+
+After commit no other backend may serve the request (ADR-0002). The shell SHALL report
+commit to the core as the event `Commit`, for exactly these causes:
+
+- **content**: the first content arrives, see [Commit on First Content](#requirement-commit-on-first-content);
+- **answer**: the backend answers with an error of its own, see [Commit on an Error Answer](#requirement-commit-on-an-error-answer);
+- **sending**: a request that is not safe to repeat is sent, see [Commit on Sending When Not Safe to Repeat](#requirement-commit-on-sending-when-not-safe-to-repeat).
+
+The core SHALL treat all three alike. The first one commits; a later one MUST NOT change the
+state. The cause of the commit SHALL be recorded on the trace.
+
+#### Scenario: Content after a commit on sending
+
+- **WHEN** a tool call committed to `a` when it was sent, and the first content of the response then arrives
+- **THEN** the state stays `Committed(a)` and the trace gives `sending` as the cause
+
+### Requirement: Commit on First Content
 
 The machine SHALL commit on the first content delta or tool-call delta. A reasoning
 delta is a content delta. A role-only frame and a keepalive frame MUST NOT commit. For
-a non-streaming response the machine SHALL commit on the first response body byte. An
-upstream error status or error frame received before commit is an attempt failure, unless
-the adapter reads it as the backend's answer, such as a JSON-RPC error about the request.
+a successful response that is not streamed the machine SHALL commit on the first response
+body byte.
 
 The shell MUST NOT send the client any byte before commit. It SHALL hold pre-commit
 frames, forward them in order at commit and discard them on failover (ADR-0002).
@@ -247,6 +265,22 @@ frames, forward them in order at commit and discard them on failover (ADR-0002).
 
 - **WHEN** the first non-role delta carries a tool call
 - **THEN** the machine commits on that frame
+
+### Requirement: Commit on an Error Answer
+
+An upstream error status or error frame received before commit SHALL be an attempt failure,
+unless the adapter reads it as the backend's own answer, such as a JSON-RPC error that
+rejects the request. An answer SHALL commit the attempt and reach the client unchanged.
+
+#### Scenario: Agent rejects the request
+
+- **WHEN** a client asks agent backend `a` for a task, `a` answers with status `400` and a JSON-RPC error that the adapter reads as an answer, and `b` is the next candidate
+- **THEN** the machine commits to `a`, the client receives that error and `b` is not contacted
+
+#### Scenario: Backend is overloaded
+
+- **WHEN** `a` answers a chat request with status `503`
+- **THEN** the attempt on `a` failed before commit and the machine fails over
 
 ### Requirement: Commit on Sending When Not Safe to Repeat
 
@@ -306,7 +340,7 @@ Three guards SHALL act on attempts, and only before commit:
   is open at that point MUST be skipped with reason `circuit_open`, whatever retries it has
   left. A skip MUST NOT count as an attempt.
 - **Attempt timeout**: an attempt that exceeds it is a failed attempt. After commit the
-  timeout MUST NOT cut the stream.
+  timeout MUST NOT end the request.
 
 #### Scenario: Breaker opens while the request waits
 
@@ -355,7 +389,7 @@ contacting a backend. `/metrics` is not defined here.
 
 ### Requirement: Error Handling Standards
 
-Errors MUST be wrapped with context at each layer boundary ("attempt on `a`: upstream closed before first content byte"). Sentinel error variants MUST exist for no eligible backend, candidates exhausted, policy denied, upstream error after commit and client cancelled. Errors MUST NOT be swallowed silently: each MUST be returned, recorded on the trace, or handled with a documented reason. Error reporting MUST use structured fields.
+Errors MUST be wrapped with context at each layer boundary ("attempt on `a`: upstream closed before commit"). Sentinel error variants MUST exist for no eligible backend, candidates exhausted, policy denied, upstream error after commit and client cancelled. Errors MUST NOT be swallowed silently: each MUST be returned, recorded on the trace, or handled with a documented reason. Error reporting MUST use structured fields.
 
 #### Scenario: Wrapped attempt error
 

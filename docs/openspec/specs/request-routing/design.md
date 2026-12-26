@@ -4,8 +4,8 @@
 
 [ADR-0005](../../../adrs/ADR-0005-pluggable-routing-returns-ordered-candidates.md) makes
 a router a pure function returning ordered candidates;
-[ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-first-content-byte.md) confines
-failover to the time before the first content byte. [SPEC-0001](spec.md) specifies both
+[ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-commit.md) confines
+failover to the time before commit. [SPEC-0001](spec.md) specifies both
 for every protocol adapter. Everything that decides lives in the pure,
 synchronous decision core (ADR-0001); the async shell moves bytes and clocks.
 
@@ -20,8 +20,8 @@ arrives; labels come from [SPEC-0003](../classification/spec.md) and policy
 
 - One ordered candidate list per request, with reasons, from a pure router.
 - A four-state machine whose transitions are pure and testable without a runtime.
-- Commit exactly on the first content or tool-call delta, or on sending when the request is
-  not safe to repeat.
+- Commit exactly when the first content arrives, the backend answers with an error of its
+  own, or a request that is not safe to repeat is sent.
 - Eligibility decided once, before any router runs, so no router can offer a backend that
   cannot serve the request.
 - Failover, retries and attempt timeout confined to `Attempting`.
@@ -80,7 +80,9 @@ backend moved to the same next one.
 ### Least-latency tries unobserved backends first
 
 **Choice**: a backend without a latency average goes to the front, in static priority
-order. Only a committed attempt sets or updates the average.
+order. The average is set and updated by the time from the start of an attempt to its first
+content. Commit is not the measure: a tool call commits when it is sent, long before the
+backend has shown how fast it is.
 
 **Rationale**: every backend has to be tried once before latencies can be compared. In a
 model of seven bursts over four backends, placing unobserved ones at the median sent all
@@ -120,15 +122,17 @@ one (median time to first token 8.5 s and 9.1 s); least-in-flight sent four to e
 ### State machine is an enum and a pure step function
 
 **Choice**: states `Routing`, `Attempting(n)`, `Committed(backend)`, `Done`, and two
-functions in the core. `start` takes the candidates and the retries per candidate and
-returns the first state. `step` takes those plus a state and an event and returns the next
+functions in the core. A request is in `Routing` while the shell classifies it, evaluates
+policy and routes. `start` ends that: it takes the candidates and the retries per candidate
+and returns `Attempting(0)`, or `Done` when there are no candidates. `step` takes those plus
+a state and an event and returns the next
 state, or nothing when the state does not accept the event. The remaining retries are part
 of `Attempting`. The events are:
 
 | Event | Meaning |
 |---|---|
 | `UpstreamError` | The attempt failed: connection, timeout, error status or error frame. After commit, the stream broke |
-| `FirstContent` | The first content or tool-call delta arrived, or sending starts and the request is not safe to repeat |
+| `Commit` | No other backend may serve the request: the first content arrived, the backend answered with an error of its own, or sending starts and the request is not safe to repeat |
 | `Completed` | The upstream finished the response |
 | `Skipped` | The breaker was open when the attempt would have started. Accepted only while attempting |
 
@@ -149,17 +153,24 @@ event sequences, not single steps.
   client is gone, and a machine that is no longer driven cannot start an attempt.
 - Returning an effect beside the state: rejected, it would repeat what the state says.
 
-### Commit on sending uses the same event
+### One event for every cause of commit
 
-**Choice**: for a request that is not safe to repeat, the shell reports `FirstContent` when
-it starts to send. The core needs no new event and its proofs cover the case unchanged.
+**Choice**: the shell reports `Commit` for each of the three causes. The core does not learn
+which one it was; the shell records the cause on the trace.
 
-**Rationale**: driven through the core on `main` with one retry, a backend that does the work
+**Rationale**: what follows from a commit is the same in all three cases, so one event and
+one set of proofs cover them. Repeating the event is harmless: in `Committed` it changes
+nothing, so a request that committed when it was sent needs no special case when its content
+arrives.
+
+Sending counts as a commit because a retry could repeat the work. Driven through the core on
+`main` with one retry, a backend that does the work
 and then drops the connection ran it three times under the normal rule: twice itself and once
 on the next backend. With commit on sending it ran once and the client got the error. A
 backend that refuses the connection is failed over in both cases.
 
 **Alternatives considered**:
+- One event per cause: rejected, the core would have three events with the same transition.
 - No failover at all for these requests: rejected, a stopped agent or tool server is the most
   common failure and nothing has been sent to it yet.
 - Repeating after a `503` or `429`: open, see below. Neither proves that nothing was done.
@@ -169,7 +180,7 @@ backend that refuses the connection is failed over in both cases.
 
 **Choice**: the shell classifies each SSE frame as keepalive, role-only, content
 delta, tool-call delta, usage, error or end marker. Reasoning text is a content delta.
-Only content and tool-call deltas commit. Frames that arrive before commit are held,
+Of these, only content and tool-call deltas commit. Frames that arrive before commit are held,
 then forwarded in order at commit or discarded on failover.
 
 **Rationale**: OpenAI-compatible backends open with a role-only delta. Committing on
@@ -198,8 +209,9 @@ budget would add a setting and an outcome without limiting anything new.
 
 **Choice**: the shell owns the breakers and the clock. It reads the breaker before each
 attempt and reports an open one as `Skipped`; it reports a timeout as `UpstreamError`. It
-updates breakers and the latency average from the states it lands in, through pure rules in
-the core.
+updates the breakers when an attempt ends and the latency average when its first content
+arrives, through pure rules in the core. Landing in `Committed` is not a success by itself:
+a tool call commits before the backend has done anything.
 
 **Rationale**: the shell owns shared state and the clock; the core owns the rules. No
 lock is held while deciding, except the short one that least-in-flight needs to route and
@@ -233,6 +245,7 @@ sequenceDiagram
     P-->>S: allow + permitted backends
     S->>M: route(view, labels, permitted, snapshot)
     M-->>S: eligible backends in order: a, b
+    Note over S,M: the request is in Routing until here
     S->>M: start(candidates, retries = 0)
     M-->>S: Attempting(0)
     S->>B1: request
@@ -242,7 +255,7 @@ sequenceDiagram
     S->>S: discard frames held from a
     S->>B2: request
     B2-->>S: content delta
-    S->>M: step(FirstContent)
+    S->>M: step(Commit)
     M-->>S: Committed(b)
     S->>C: frames until Done
 ```
@@ -276,6 +289,7 @@ Greenfield; nothing to migrate.
 
 ## Open Questions
 
+- Should there be a time limit for the first response to a request that committed when it was sent? A tool server that accepts the call and never answers holds the request until the client gives up. A limit could only return an error, not fail over.
 - Should a `503` or `429` to a request that is not safe to repeat allow failover? Usually the backend did nothing, but the status does not prove it. Today it goes to the client.
 - Defaults for the attempt timeout, retries per candidate and in-flight cap: the configuration specification ([SPEC-0006](../configuration/spec.md)) owns the keys; this specification fixes only that they exist.
 - What should a cost weight represent by default for local backends, which have no monetary price? The operator sets it today; the OpenTelemetry attempt traces may later suggest it.
