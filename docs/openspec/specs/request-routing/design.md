@@ -6,7 +6,7 @@
 a router a pure function returning ordered candidates;
 [ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-first-content-byte.md) confines
 failover to the time before the first content byte. [SPEC-0001](spec.md) specifies both
-for the `/v1/chat/completions` proxy. Everything that decides lives in the pure,
+for every protocol adapter. Everything that decides lives in the pure,
 synchronous decision core (ADR-0001); the async shell moves bytes and clocks.
 
 Constraints: the core cannot be interrupted mid-computation, so timeouts arrive as
@@ -20,7 +20,8 @@ arrives; labels come from [SPEC-0003](../classification/spec.md) and policy
 
 - One ordered candidate list per request, with reasons, from a pure router.
 - A four-state machine whose transitions are pure and testable without a runtime.
-- Commit exactly on the first content or tool-call delta.
+- Commit exactly on the first content or tool-call delta, or on sending when the request is
+  not safe to repeat.
 - Eligibility decided once, before any router runs, so no router can offer a backend that
   cannot serve the request.
 - Failover, retries and attempt timeout confined to `Attempting`.
@@ -124,7 +125,7 @@ of `Attempting`. The events are:
 | Event | Meaning | In the core |
 |---|---|---|
 | `UpstreamError` | The attempt failed: connection, timeout, error status or error frame. After commit, the stream broke | Yes |
-| `FirstContent` | The first content or tool-call delta arrived | Yes |
+| `FirstContent` | The first content or tool-call delta arrived, or sending starts and the request is not safe to repeat | Yes |
 | `Completed` | The upstream finished the response | Yes |
 | `Skipped` | The breaker was open when the attempt would have started | Not yet |
 
@@ -144,6 +145,22 @@ event sequences, not single steps.
 - An event for a client disconnect: rejected. The machine has nothing to decide once the
   client is gone, and a machine that is no longer driven cannot start an attempt.
 - Returning an effect beside the state: rejected, it would repeat what the state says.
+
+### Commit on sending uses the same event
+
+**Choice**: for a request that is not safe to repeat, the shell reports `FirstContent` when
+it starts to send. The core needs no new event and its proofs cover the case unchanged.
+
+**Rationale**: driven through the core on `main` with one retry, a backend that does the work
+and then drops the connection ran it three times under the normal rule: twice itself and once
+on the next backend. With commit on sending it ran once and the client got the error. A
+backend that refuses the connection is failed over in both cases.
+
+**Alternatives considered**:
+- No failover at all for these requests: rejected, a stopped agent or tool server is the most
+  common failure and nothing has been sent to it yet.
+- Repeating after a `503` or `429`: open, see below. Neither proves that nothing was done.
+- Relying on the backend to detect duplicates: rejected, A2A only says that agents may do so.
 
 ### Frame meaning decides commit
 
@@ -256,6 +273,7 @@ Greenfield; nothing to migrate.
 
 ## Open Questions
 
+- Should a `503` or `429` to a request that is not safe to repeat allow failover? Usually the backend did nothing, but the status does not prove it. Today it goes to the client.
 - Which tools should eligibility compare? `tools` in a chat request names functions the client runs, while an MCP listing names tools the backend's server runs. As [ADR-0008](../../../adrs/ADR-0008-speak-the-internals-of-chat-mcp-and-a2a.md) and this specification stand, a coding agent that sends its own tools is refused by every backend that has a listing. Backends without a listing are not affected.
 - Defaults for the attempt timeout, retries per candidate and in-flight cap: the configuration specification ([SPEC-0006](../configuration/spec.md)) owns the keys; this specification fixes only that they exist.
 - What should a cost weight represent by default for local backends, which have no monetary price? The operator sets it today; the OpenTelemetry attempt traces may later suggest it.

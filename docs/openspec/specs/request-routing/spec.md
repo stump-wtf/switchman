@@ -16,8 +16,8 @@ requires: [SPEC-0002, SPEC-0003]
 
 ## Overview
 
-Request routing turns one `/v1/chat/completions` request into an attempt on one
-**backend**, and into a new attempt on another backend when the first fails early. The
+Request routing turns one request, from any protocol adapter
+([SPEC-0005](../protocol-adapters/spec.md)), into an attempt on one **backend**, and into a new attempt on another backend when the first fails early. The
 steps run in this order: classification, policy, routing, attempts. Routing first narrows
 the configured backends to the **eligible** ones, then a **router** orders those into
 **candidates**, and a state machine works through the list. Only the state machine
@@ -32,9 +32,11 @@ upstream connection, SSE parsing and clocks.
 
 Before the router runs, the core SHALL leave out every configured backend that:
 
+- does not serve the request's protocol, or the agent or MCP server it names, reason `not_served`;
+- is not the backend that holds the task or context the request belongs to, reason `affinity`;
 - policy does not permit ([SPEC-0002](../policy-evaluation/spec.md)), reason `policy`;
 - the snapshot reports unavailable, reason `unavailable`;
-- is known to lack a tool the request defines, reason `missing_tool`;
+- is known to lack a tool the request defines or calls, reason `missing_tool`;
 - is known to have a context shorter than the request's token estimate, reason `context_length`.
 
 This SHALL apply whichever router is configured, and the router SHALL receive only the
@@ -59,6 +61,11 @@ with a terminal error that names each backend and its reason. No attempt is made
 
 - **WHEN** `a` has no requests in flight because its circuit breaker is open, and `b` has three
 - **THEN** the candidate list is `[b]` with every built-in router
+
+#### Scenario: Request for a task on an unavailable backend
+
+- **WHEN** a request names a task that `a` holds, `a` is unavailable and `b` serves the same agent
+- **THEN** the request fails with `a` as `unavailable` and `b` as `affinity`, and `b` is not contacted
 
 #### Scenario: No eligible backend
 
@@ -197,7 +204,8 @@ upstream error or a timeout.
 The machine SHALL commit on the first content delta or tool-call delta. A reasoning
 delta is a content delta. A role-only frame and a keepalive frame MUST NOT commit. For
 a non-streaming response the machine SHALL commit on the first response body byte. An
-upstream error status or error frame received before commit is an attempt failure.
+upstream error status or error frame received before commit is an attempt failure, unless
+the adapter reads it as the backend's answer, such as a JSON-RPC error about the request.
 
 The shell MUST NOT send the client any byte before commit. It SHALL hold pre-commit
 frames, forward them in order at commit and discard them on failover (ADR-0002).
@@ -231,6 +239,28 @@ frames, forward them in order at commit and discard them on failover (ADR-0002).
 
 - **WHEN** the first non-role delta carries a tool call
 - **THEN** the machine commits on that frame
+
+### Requirement: Commit on Sending When Not Safe to Repeat
+
+The adapter says for each request whether it is safe to repeat. A request that is not, such
+as an A2A message or an MCP tool call, may already have had its effect when the connection
+breaks. For such a request the shell SHALL commit the attempt when it starts to send the
+request on an established connection, before the first byte is sent. A backend that cannot be
+connected to is an attempt failure as usual.
+
+After this commit nothing is held back, every failure goes to the client, and the request
+MUST NOT be sent again, to any backend. When the backend fails before it has answered, the
+client SHALL receive an error in its protocol's format.
+
+#### Scenario: Tool server dies while the tool runs
+
+- **WHEN** a tool call that is not safe to repeat was sent to `a`, `a` closes the connection without an answer, `b` is the next candidate and retries are left
+- **THEN** the client receives an error, `b` is not contacted, and the tool was started once
+
+#### Scenario: Tool server refuses the connection
+
+- **WHEN** the same call finds that `a` refuses the connection
+- **THEN** the attempt on `a` failed before commit and the call is sent to `b`
 
 ### Requirement: Committed Backend Never Changes
 
@@ -298,17 +328,21 @@ The error MUST be recorded on the trace.
 
 ### Requirement: HTTP Endpoint Surface
 
-The shell SHALL expose exactly two endpoints for this capability. Other paths MUST
-return `404` without contacting a backend. `/metrics` is not defined here.
+The shell SHALL expose `/healthz` and the routes that the registered protocol adapters
+declare ([SPEC-0005](../protocol-adapters/spec.md)). Other paths MUST return `404` without
+contacting a backend. `/metrics` is not defined here.
 
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
 | POST | /v1/chat/completions | Required | OpenAI-compatible proxy, streaming and non-streaming |
+| POST | /a2a/{agent} | Required | A2A, JSON-RPC binding |
+| GET | /a2a/{agent}/.well-known/agent-card.json | Required | The agent's card |
+| POST | /mcp/{server} | Required | MCP, Streamable HTTP |
 | GET | /healthz | Public | Process liveness; contacts no backend |
 
 #### Scenario: Unknown path
 
-- **WHEN** a client requests `/v1/models`
+- **WHEN** a client requests `/v1/models`, or `/a2a/x` when no backend serves an agent `x`
 - **THEN** the proxy responds `404`
 
 ### Requirement: Error Handling Standards
@@ -343,7 +377,7 @@ setting of [SPEC-0006](../configuration/spec.md).
 
 | Endpoint | Auth | Justification |
 |----------|------|---------------|
-| POST /v1/chat/completions | Required when a token is configured; otherwise loopback-only | Spends local compute and reaches backends |
+| Every route of a protocol adapter | Required when a token is configured; otherwise loopback-only | Spends local compute, reaches backends, and can start agents and tools |
 | GET /healthz | Public | Liveness probe; returns only `ok`, contacts no backend |
 
 When no token is configured the proxy MUST refuse to start on a non-loopback bind
@@ -371,11 +405,11 @@ All HTTP responses MUST include:
 
 ### Request Body Size Limits
 
-`/v1/chat/completions` MUST reject bodies over a configured limit with `413`, reading no more than the limit plus one byte and parsing nothing. The limit is the `limits.request_body_bytes` setting of [SPEC-0006](../configuration/spec.md). Default: 8 MiB, large enough for long local-model contexts.
+Every route that accepts a body MUST reject bodies over a configured limit with `413`, reading no more than the limit plus one byte and parsing nothing. The limit is the `limits.request_body_bytes` setting of [SPEC-0006](../configuration/spec.md). Default: 8 MiB, large enough for long local-model contexts.
 
 ### CSRF Protection
 
-The proxy sets no cookies and holds no browser credentials; the bearer token travels only in a header the browser does not attach on its own. There is no CSRF surface and no token mechanism.
+The proxy sets no cookies, and a browser does not attach the bearer token on its own. Without a token, though, any web page the user opens can send a request to a loopback address, and that request could start a tool. The proxy MUST therefore reject requests with an `Origin` header it does not allow ([SPEC-0005](../protocol-adapters/spec.md)).
 
 ### Redirect Validation
 
