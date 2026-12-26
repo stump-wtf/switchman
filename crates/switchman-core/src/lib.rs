@@ -21,11 +21,12 @@ verus! {
 
 /// Failover State Machine
 ///
-/// The state machine from ADR-0002: fail over only before the first content
-/// byte. A request starts in `Routing`, moves to `Attempting` the first
-/// candidate, and may move to the next candidate (or give up) only while
-/// attempting. The first content delta commits the backend; after that the
-/// backend never changes and upstream errors pass through to the client.
+/// The state machine from ADR-0002: fail over only before commit. A request
+/// is in `Routing` until its candidates are known. `start` then moves it to
+/// `Attempting` the first one, or to `Done` when there is none. It may move to
+/// the next candidate (or give up) only while attempting. `Commit` binds the
+/// request to the backend being attempted; after that the backend never
+/// changes and upstream errors pass through to the client.
 ///
 /// `start` and `step` are total: no preconditions and no panic, so the
 /// unverified shell can call them with whatever it has. An event the state
@@ -56,6 +57,10 @@ verus! {
 ///   `Attempting`, which would have counted a skipped candidate; it now counts
 ///   results. `attempts_made` was a position rather than a count once a skip
 ///   can jump ahead, so it became `slots_passed`.
+///
+/// @joestump 12/25/2026 - Renamed the event `FirstContent` to `Commit`. Content
+///   is only one reason to commit: a request that must not run twice commits
+///   when it is sent, before any content exists. Transitions are unchanged.
 pub mod failover {
     // Only the specs and proofs need the prelude, and they are erased in a
     // normal build.
@@ -79,11 +84,15 @@ pub mod failover {
     /// What the shell observed on the current attempt.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Event {
-        /// The upstream failed before any content byte was forwarded.
+        /// The attempt failed or, after commit, the response broke off.
         UpstreamError,
-        /// The first content or tool-call delta arrived. Role-only and
-        /// keepalive frames are not this event.
-        FirstContent,
+        /// From here on no other backend may serve the request. The shell
+        /// reports this when the first content or tool-call delta arrives,
+        /// when the backend answers with an error of its own, or when it
+        /// starts to send a request that is not safe to repeat. Role-only and
+        /// keepalive frames are not this event. Reporting it again after
+        /// commit changes nothing.
+        Commit,
         /// The upstream finished the response.
         Completed,
         /// The candidate's circuit breaker was open when the attempt would
@@ -114,7 +123,7 @@ pub mod failover {
         /// `remaining_retries` counts the retries left for this candidate
         /// before moving on to the next.
         Attempting { index: usize, remaining_retries: usize },
-        /// The first content byte was forwarded from `backend`.
+        /// Only `backend` may serve the request from here on.
         Committed { backend: BackendId },
         /// Terminal.
         Done { outcome: Outcome },
@@ -168,7 +177,7 @@ pub mod failover {
                                 Some(FailoverState::Done { outcome: Outcome::Exhausted })
                             }
                         }
-                        Event::FirstContent => Some(FailoverState::Committed {
+                        Event::Commit => Some(FailoverState::Committed {
                             backend: candidates[index as int].backend,
                         }),
                         Event::Completed => Some(FailoverState::Done {
@@ -195,7 +204,7 @@ pub mod failover {
                 Event::UpstreamError => Some(FailoverState::Done {
                     outcome: Outcome::Errored { backend },
                 }),
-                Event::FirstContent => Some(state),
+                Event::Commit => Some(state),
                 Event::Completed => Some(FailoverState::Done {
                     outcome: Outcome::Completed { backend },
                 }),
@@ -258,8 +267,8 @@ pub mod failover {
     /// How many attempts `events` reports a result for, starting from `state`.
     /// Landing in `Attempting` does not count, because the shell may answer it
     /// with `Skipped` instead of an attempt. While attempting, every other
-    /// event is the result of exactly one attempt: it failed, produced content
-    /// or completed. Events after the commit belong to an attempt that is
+    /// event is the result of exactly one attempt: it failed, committed or
+    /// completed. Events after the commit belong to an attempt that is
     /// already counted. An attempt still running after the last event is not
     /// counted here; see `attempts_pending`.
     pub open spec fn attempts_started(candidates: Seq<Candidate>, retries_per_candidate: usize, state: FailoverState, events: Seq<Event>) -> int
@@ -344,7 +353,7 @@ pub mod failover {
                                 Some(FailoverState::Done { outcome: Outcome::Exhausted })
                             }
                         }
-                        Event::FirstContent => Some(FailoverState::Committed { backend }),
+                        Event::Commit => Some(FailoverState::Committed { backend }),
                         Event::Completed => Some(FailoverState::Done {
                             outcome: Outcome::Completed { backend },
                         }),
@@ -363,7 +372,7 @@ pub mod failover {
             }
             FailoverState::Committed { backend } => match event {
                 Event::UpstreamError => Some(FailoverState::Done { outcome: Outcome::Errored { backend } }),
-                Event::FirstContent => Some(*state),
+                Event::Commit => Some(*state),
                 Event::Completed => Some(FailoverState::Done { outcome: Outcome::Completed { backend } }),
                 Event::Skipped => None,
             },
@@ -565,17 +574,17 @@ pub mod failover {
     {
     }
 
-    /// Content and completion belong to the candidate being attempted: no
+    /// Commit and completion belong to the candidate being attempted: no
     /// other backend can be committed to or credited with the response.
     pub proof fn lemma_attempt_serves_its_own_candidate(candidates: Seq<Candidate>, retries_per_candidate: usize, state: FailoverState, event: Event, next: FailoverState)
         requires
             state is Attempting,
-            event is FirstContent || event is Completed,
+            event is Commit || event is Completed,
             step_spec(candidates, retries_per_candidate, state, event) == Some(next),
         ensures
             state->index < candidates.len(),
             served_by(next, candidates[state->index as int].backend),
-            event is FirstContent ==> next is Committed,
+            event is Commit ==> next is Committed,
             event is Completed ==> next is Done,
     {
     }
@@ -1005,7 +1014,7 @@ mod tests {
     }
 
     #[test]
-    fn first_content_commits_and_errors_pass_through() {
+    fn commit_binds_the_backend_and_errors_pass_through() {
         let cands = candidates(2);
         let step = |s: &FailoverState, e: Event| {
             super::failover::step(&cands, 1, s, e).expect("event should be legal")
@@ -1020,14 +1029,14 @@ mod tests {
                 remaining_retries: 1
             }
         );
-        let s = step(&s, Event::FirstContent);
+        let s = step(&s, Event::Commit);
         assert_eq!(
             s,
             FailoverState::Committed {
                 backend: BackendId { index: 1 }
             }
         );
-        let s = step(&s, Event::FirstContent);
+        let s = step(&s, Event::Commit);
         assert_eq!(
             s,
             FailoverState::Committed {
@@ -1049,7 +1058,7 @@ mod tests {
     fn routing_accepts_no_event_and_completion_commits_nothing() {
         let cands = candidates(2);
         assert_eq!(
-            super::failover::step(&cands, 1, &FailoverState::Routing, Event::FirstContent),
+            super::failover::step(&cands, 1, &FailoverState::Routing, Event::Commit),
             None
         );
         let s = super::failover::start(&cands, 1);
@@ -1077,7 +1086,7 @@ mod tests {
             .collect();
         let s = super::failover::start(&cands, 0);
         assert_eq!(
-            super::failover::step(&cands, 0, &s, Event::FirstContent),
+            super::failover::step(&cands, 0, &s, Event::Commit),
             Some(FailoverState::Committed {
                 backend: BackendId { index: 2 }
             })

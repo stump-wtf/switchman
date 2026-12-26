@@ -18,8 +18,9 @@ tracing land in later changes.
   content into labels.
 - **Trace** every request, classification, policy decision and upstream
   attempt with OpenTelemetry.
-- **Fail over** between backends only before the first content byte reaches
-  the client. After that the attempt is committed and errors pass through.
+- **Fail over** between backends only until the attempt commits: when the
+  backend's answer begins, or as soon as a request that must not run twice is
+  sent. After that errors pass through.
 - **Understand** the protocols it proxies: `/v1/chat`, MCP (tool capability)
   and A2A (agent skills).
 
