@@ -39,9 +39,10 @@ expression language with a pure evaluation function that fits the decision core.
 
 Policy evaluates over two things and nothing else:
 
-* **Request view**: the content-free summary of the request: model, stream flag,
-  tool names, message roles and message count, token estimate, auth identity and
-  selected headers.
+* **Request view**: the content-free summary of the request: protocol and method, the
+  model, agent, MCP server or tool it names, stream flag, tool names, message roles and
+  message count, token estimate, auth identity and selected headers. A field that the
+  protocol does not have is absent, and reading it without a `has()` guard is an `error`.
 * **Labels**: the classifiers' output.
 
 Message content never reaches the policy evaluator. This is a type-level split in
@@ -166,7 +167,7 @@ bring back a policy that fails open.
 
 ```mermaid
 flowchart LR
-    REQ[Client request] --> PV["Build request view<br/>model, stream, tools, roles, count, tokens, auth, headers"]
+    REQ[Client request] --> PV["Build request view<br/>protocol, model, agent, server, tools, roles, count, tokens, auth, headers"]
     REQ --> CL["Classifiers (async, in shell)<br/>the only layer that sees content"]
     CL --> L[labels]
     PV --> PE["CEL policy evaluation (core)<br/>under a deadline"]
