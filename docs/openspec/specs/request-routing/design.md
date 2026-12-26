@@ -125,12 +125,12 @@ returns the first state. `step` takes those plus a state and an event and return
 state, or nothing when the state does not accept the event. The remaining retries are part
 of `Attempting`. The events are:
 
-| Event | Meaning | In the core |
-|---|---|---|
-| `UpstreamError` | The attempt failed: connection, timeout, error status or error frame. After commit, the stream broke | Yes |
-| `FirstContent` | The first content or tool-call delta arrived, or sending starts and the request is not safe to repeat | Yes |
-| `Completed` | The upstream finished the response | Yes |
-| `Skipped` | The breaker was open when the attempt would have started | Not yet |
+| Event | Meaning |
+|---|---|
+| `UpstreamError` | The attempt failed: connection, timeout, error status or error frame. After commit, the stream broke |
+| `FirstContent` | The first content or tool-call delta arrived, or sending starts and the request is not safe to repeat |
+| `Completed` | The upstream finished the response |
+| `Skipped` | The breaker was open when the attempt would have started. Accepted only while attempting |
 
 The shell acts on the state it lands in: `Attempting(n)` connects to candidate `n`,
 `Committed` releases the held frames, `Done` ends the request. Role-only and keepalive
@@ -267,7 +267,7 @@ body byte, and an error status before that is an attempt failure.
 - **A backend that fails fast looks idle, and unobserved**: its count stays near zero and it never gets a latency average, so least-in-flight and least-latency both try it first every time. In a test with one such backend and no circuit breaker, every request needed a failover. Mitigation: a backend whose breaker is open is not eligible.
 - **Least-latency does not revisit a slow backend**: an average moves only when the backend is used, so one slow first answer (a model load) can keep it last until the others slow down. Accepted; least-in-flight does not have this problem.
 - **The token estimate is rough**: a request close to a backend's context length can be left out although it would fit. Accepted; the trace shows `context_length` as the reason.
-- **The core has no `Skipped` event yet**: the breaker check before each attempt needs it. It has to be added with proofs that a skip starts no attempt and never leaves `Committed`, before the shell is written.
+- **The core cannot tell a due attempt from a running one**: it would accept `Skipped` in both cases. The shell must report a skip only instead of an attempt, never during one.
 - **Loopback-only without a token**: LAN users must set a token. Accepted.
 
 ## Migration Plan
