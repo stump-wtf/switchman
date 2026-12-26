@@ -10,10 +10,10 @@ related: [ADR-0002, ADR-0005, ADR-0006]
 ## Context and Problem Statement
 
 Switchman must understand the internals of the protocols it carries to route well. A
-proxy that only shoves bytes cannot do cost-aware routing, match tools to backends or keep
-an agent's task with the agent that runs it. Three protocols matter now: OpenAI-compatible `/v1/chat`, MCP and
-A2A. More will follow, and the existing ones keep changing: MCP published three revisions
-in 2025 and another in 2026.
+proxy that only shoves bytes cannot do cost-aware routing, send a tool call to a server that
+has the tool or keep an agent's task with the agent that runs it. Three protocols matter
+now: OpenAI-compatible `/v1/chat`, MCP and A2A. More will follow, and the existing ones keep
+changing: MCP published three revisions in 2025 and another in 2026.
 
 All of them run over HTTP/1.1 or HTTP/2. They differ in what a message means, not in how
 it travels. How does switchman inspect and manage several protocols without building each
@@ -104,10 +104,14 @@ All three carry client traffic in the first version. They are built in this orde
 * A client picks an agent by the skills in its card. switchman serves the card with its own
   address and authentication in place of the backend's. Skills therefore do not decide
   between backends.
-* A tool listing is a routing constraint: a backend that does not expose the required
-  tools is not a candidate, not merely deprioritised. This holds whichever router is
-  configured (ADR-0005). A missing listing is unknown, not empty: a plain model server has
-  no tool listing and stays a candidate.
+* A tool listing is a routing constraint for MCP tool calls: a backend that does not list the
+  called tool is not a candidate, not merely deprioritised. This holds whichever router is
+  configured (ADR-0005). A missing listing is unknown, not empty, so a backend whose listing
+  failed stays a candidate.
+* A tool listing says nothing about chat requests. The `tools` in a chat request are
+  functions that the client runs, such as a coding agent's `bash`; the model only asks for
+  them. An MCP listing names tools that the server runs. Comparing the two would refuse
+  backends whose model can serve the request.
 * A task belongs to the agent that created it, so later requests for it go to the same
   backend and never fail over. switchman has no database and remembers this in memory only.
 * A request that is not safe to repeat commits when it is sent (ADR-0002).

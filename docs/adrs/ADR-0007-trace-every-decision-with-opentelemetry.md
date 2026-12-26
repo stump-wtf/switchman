@@ -56,8 +56,8 @@ Attributes recorded for a decision:
 * policy result: allow, deny (with reason) or error
 * why each loser lost: the reason attached to each candidate, and for failed attempts in
   `Attempting`, what ended them (backend error, circuit breaker, retry budget, timeout)
-* why a backend was never a candidate: not permitted by policy, unavailable, or lacking a
-  tool or the context length the request needs
+* why a backend was never a candidate: not permitted by policy, unavailable, or lacking
+  the context length the request needs or the tool an MCP call names
 * the upstream trace id: read from the upstream response and recorded on the attempt
   span when there is one, so a user can jump from the router trace to the backend's
 
