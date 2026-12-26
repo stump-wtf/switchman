@@ -16,7 +16,7 @@ requires: [SPEC-0001]
 
 switchman inspects and manages protocols through a pluggable framework ([ADR-0008](../../../adrs/ADR-0008-speak-the-internals-of-chat-mcp-and-a2a.md)). Every protocol is an **adapter** behind one interface, and every adapter runs over one shared HTTP transport, HTTP/1.1 or HTTP/2. The first three adapters all carry client traffic and are built in this order: OpenAI-compatible `/v1/chat/completions`, A2A, MCP.
 
-An adapter turns its protocol into neutral terms. Requests become the content-free request view that policy and routing consume ([SPEC-0001](../request-routing/spec.md)). Response frames become effects that say when the first content arrives ([ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-first-content-byte.md)). A backend's MCP tool listing becomes a capability constraint on MCP tool calls, not a mere label, and an A2A task stays with the agent that created it.
+An adapter turns its protocol into neutral terms. Requests become the content-free request view that policy and routing consume ([SPEC-0001](../request-routing/spec.md)). Responses become effects that say when an attempt commits, fails or ends ([ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-commit.md)). A backend's MCP tool listing becomes a capability constraint on MCP tool calls, not a mere label, and an A2A task stays with the agent that created it.
 
 ## Requirements
 
@@ -24,7 +24,7 @@ An adapter turns its protocol into neutral terms. Requests become the content-fr
 
 switchman MUST reach every protocol through one adapter interface. An adapter is compiled in, registered in the binary by name, and implements one or both halves:
 
-- **Traffic**: declares the routes it serves (method and path), reads a request into the request view and the content for classifiers, says whether the request is safe to repeat and which task it belongs to, reads each response frame, changes a field for a backend, and writes an error in the protocol's own format.
+- **Traffic**: declares the routes it serves (method and path), reads a request into the request view and the content for classifiers, says whether the request is safe to repeat and which task it belongs to, reads each frame of a streamed response and the body of any other, changes a field for a backend, and writes an error in the protocol's own format.
 - **Management**: discovers what a backend can do, as capability constraints, and refreshes it. Discovery belongs to the backend and not to a request, so a client that disconnects MUST NOT cancel it.
 
 The following rules apply to every adapter:
@@ -86,27 +86,51 @@ The shell MUST own HTTP once for all adapters: the listener, the bearer token, t
 - **WHEN** two requests share an HTTP/2 connection and the client resets the first
 - **THEN** the upstream request of the first is cancelled and the second keeps streaming
 
-### Requirement: Frame Effects
+### Requirement: Response Effects
 
-For each frame of a streamed response an adapter MUST return exactly one effect, and the token usage if the frame carries any:
+An adapter MUST return exactly one effect for each frame of a streamed response, and one for the body of an error response that is not streamed. With it come the token usage and the task and context IDs, if there are any:
 
 | Effect | Meaning |
 |--------|---------|
 | commit | The first content for the client has arrived. Later commits change nothing |
-| fail | The backend failed. An error that is the agent's or tool's answer is not a failure |
+| answer | The backend ended the response with an error of its own, such as a JSON-RPC error that rejects the request |
+| fail | The backend failed |
 | end | The response is complete |
 | neutral | None of these |
 
-The state machine MUST act on effects only, never on a frame. Reading a frame MUST be a pure function of the frame. A response that is not streamed commits on its first body byte ([SPEC-0001](../request-routing/spec.md)); there the adapter only reads the usage.
+Reading a frame or a body MUST be a pure function of the bytes and the HTTP status. The body of an error response MUST be read up to a size limit before the adapter is asked; one that is longer is a failure. From the body of a successful response that is not streamed the adapter only reads the usage and the IDs, because the first byte already commits.
 
 #### Scenario: Neutral frames before content
 
 - **WHEN** an adapter returns neutral, neutral and then commit
 - **THEN** the attempt commits on the third frame and the first two are forwarded before it
 
+### Requirement: State Machine Events
+
+The state machine MUST act on events only, never on a frame, a body or a protocol. The shell MUST report the events of [SPEC-0001](../request-routing/spec.md) as follows, for every adapter:
+
+| Event | Reported when |
+|-------|---------------|
+| `Commit`, cause `sending` | The shell starts to send a request that the adapter marked as not safe to repeat |
+| `Commit`, cause `content` | The effect is commit, or the first body byte of a successful response that is not streamed arrives |
+| `Commit`, cause `answer`, then `Completed` | The effect is answer |
+| `UpstreamError` | The effect is fail, the connection cannot be made or breaks, or the attempt times out before commit |
+| `Completed` | The effect is end, or the body of a successful response that is not streamed ends |
+| `Skipped` | The circuit breaker is open when an attempt is due |
+
+#### Scenario: Error answer in a response that is not streamed
+
+- **WHEN** a client calls `GetTask`, and the agent answers with status `400` and a JSON-RPC error
+- **THEN** the adapter returns answer, the shell reports `Commit` and then `Completed`, and the error reaches the client unchanged
+
+#### Scenario: Request that is not safe to repeat
+
+- **WHEN** the adapter marks a request as not safe to repeat and the connection to the backend is established
+- **THEN** the shell reports `Commit` before it sends the first byte, and asks the adapter only when the response arrives
+
 ### Requirement: Adapter Contract Tests
 
-One set of tests MUST run against every registered adapter. It MUST check that the request view holds no content, that no frame before the first content commits, that errors are in the protocol's own format, and that the adapter makes no connection outside the shared transport. The tests MUST also register an adapter for an invented protocol and send requests through it from end to end.
+One set of tests MUST run against every registered adapter. It MUST check that the request view holds no content, that no frame commits before the first content or an error answer, that errors are in the protocol's own format, and that the adapter makes no connection outside the shared transport. The tests MUST also register an adapter for an invented protocol and send requests through it from end to end.
 
 #### Scenario: Content leaks into the request view
 
@@ -139,7 +163,7 @@ The chat adapter's SSE parser MUST classify each frame as exactly one of seven k
 - **error frame** (fail): a frame carrying an `error` object, or one that does not parse
 - **end marker** (end): `data: [DONE]`
 
-A frame that carries both a delta and `usage` is classified by its delta, and its usage is still recorded. A content delta or a tool-call delta commits the attempt per [ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-first-content-byte.md); no other kind does. Before commit an error frame is an attempt failure; after commit it passes through unchanged.
+A frame that carries both a delta and `usage` is classified by its delta, and its usage is still recorded. A content delta or a tool-call delta commits the attempt per [ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-commit.md); no other kind does. Before commit an error frame is an attempt failure; after commit it passes through unchanged.
 
 #### Scenario: Role-only frame does not commit
 

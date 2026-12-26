@@ -33,7 +33,7 @@ switchman's four pillars start with OpenTelemetry traces of every decision ([ADR
 ### Span tree: request → classification, policy, routing, attempts
 
 **Choice**: One root span per request. Classification, policy evaluation and routing each get one child span. Every upstream attempt gets its own child span, numbered, including failed attempts before commit.
-**Rationale**: Failover only happens before the first content byte ([ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-first-content-byte.md)), so each attempt span matches one entry into `Attempting`, and the tree reads like the state machine: `Routing` → `Attempting(0)` → `Attempting(1)` → `Committed` → `Done`. A skipped candidate starts no attempt and gets no span; the request span records it with its reason.
+**Rationale**: Failover only happens before commit ([ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-commit.md)), so each attempt span matches one entry into `Attempting`, and the tree reads like the state machine: `Routing` → `Attempting(0)` → `Attempting(1)` → `Committed` → `Done`. A skipped candidate starts no attempt and gets no span; the request span records it with its reason.
 **Alternatives considered**:
 - One span for all attempts with events: rejected, per-attempt attributes (backend address, upstream trace id, usage) differ per attempt and belong on their own span.
 
@@ -87,7 +87,7 @@ sequenceDiagram
     loop each attempt until commit or exhaustion
         S->>S: attempt span n (backend, attempt number)
         Note over S: traceparent sent upstream
-        S-->>C: stream frames (commit on first content byte)
+        S-->>C: forward the response once the attempt committed
     end
     S->>S: record winner on request span
     S-->>C: response completes

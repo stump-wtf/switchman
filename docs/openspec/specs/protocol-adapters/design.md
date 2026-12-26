@@ -4,7 +4,7 @@
 
 switchman proxies OpenAI-compatible traffic to local model servers (vLLM, Ollama, llama.cpp) and must also understand MCP and A2A. More protocols will follow, so [ADR-0008](../../../adrs/ADR-0008-speak-the-internals-of-chat-mcp-and-a2a.md) makes protocol inspection and management a pluggable framework: one adapter interface over one shared HTTP transport.
 
-The adapters' output feeds the request view consumed by policy and routing ([SPEC-0001](../request-routing/spec.md)) and the commit point of the failover state machine ([ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-first-content-byte.md)). The stack is `tokio` + `axum`, hand-written `serde` types for `/v1/chat`, `rmcp` for MCP (implements revision `2026-07-28`, compatible with `2025-11-25`) and the official `a2aproject/a2a-rs` crates for A2A (`a2a-lf` 0.4.x core types, `a2a-client-lf` 0.3.x client). None of this is implemented yet.
+The adapters' output feeds the request view consumed by policy and routing ([SPEC-0001](../request-routing/spec.md)) and the commit point of the failover state machine ([ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-commit.md)). The stack is `tokio` + `axum`, hand-written `serde` types for `/v1/chat`, `rmcp` for MCP (implements revision `2026-07-28`, compatible with `2025-11-25`) and the official `a2aproject/a2a-rs` crates for A2A (`a2a-lf` 0.4.x core types, `a2a-client-lf` 0.3.x client). None of this is implemented yet.
 
 ## Goals / Non-Goals
 
@@ -44,6 +44,7 @@ trait Traffic: Send + Sync {
     fn routes(&self) -> Vec<Route>;
     fn read_request(&self, head: &Head, body: &[u8]) -> Result<Parsed, ProtocolError>;
     fn read_frame(&self, frame: &[u8]) -> Reading;
+    fn read_body(&self, status: StatusCode, body: &[u8]) -> Reading;
     fn rewrite(&self, body: &[u8], edit: &Edit) -> Result<Vec<u8>, ProtocolError>;
     fn error_body(&self, failure: &Failure) -> Vec<u8>;
 }
@@ -54,11 +55,11 @@ trait Management: Send + Sync {
 }
 
 struct Parsed { view: RequestView, content: Content, safe_to_repeat: bool, owned_by: Vec<OwnerKey> }
-struct Reading { effect: FrameEffect, usage: Option<Usage>, owner_keys: Vec<OwnerKey> }
-enum FrameEffect { Commit, Fail, End, Neutral }
+struct Reading { effect: Effect, usage: Option<Usage>, owner_keys: Vec<OwnerKey> }
+enum Effect { Commit, Answer, Fail, End, Neutral }
 ```
 
-**Rationale**: The traffic half is synchronous and does no I/O, so it can be tested on recorded bytes. The management half is the only one that talks to a backend, and it is handed the client to do it with. An adapter can have one half only, as chat does today: it learns nothing from backends yet. The adapter reports owner keys, such as an A2A task ID, but the shell keeps the table, so adapters stay free of state. The shell translates `Commit`, `Fail` and `End` to the state machine's `FirstContent`, `UpstreamError` and `Completed`.
+**Rationale**: The traffic half is synchronous and does no I/O, so it can be tested on recorded bytes. The management half is the only one that talks to a backend, and it is handed the client to do it with. An adapter can have one half only, as chat does today: it learns nothing from backends yet. The adapter reports owner keys, such as an A2A task ID, but the shell keeps the table, so adapters stay free of state. The shell translates the effects `Commit`, `Fail` and `End` to the state machine's events `Commit`, `UpstreamError` and `Completed`, and `Answer` to `Commit` followed by `Completed`. Two commits do not come from an effect: the shell reports one itself when it sends a request with `safe_to_repeat` false, and one at the first body byte of a successful response that is not streamed.
 **Alternatives considered**:
 - One flat trait: rejected, an adapter with one half would have to stub out the other.
 - One handler per protocol without a trait: rejected, authentication, limits and cancellation would be written once per protocol, and protocol types would reach routing and policy.
@@ -74,7 +75,7 @@ enum FrameEffect { Commit, Fail, End, Neutral }
 
 ### Requests that act commit when they are sent
 
-**Choice**: The adapter marks each request as safe to repeat or not. One that is not commits when sending starts ([ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-first-content-byte.md)).
+**Choice**: The adapter marks each request as safe to repeat or not. One that is not commits when sending starts ([ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-commit.md)).
 **Rationale**: A2A says that agents MAY detect a repeated message, so switchman cannot rely on it. For MCP the listing can mark a tool as read-only, and only then is a repeated call harmless. `idempotentHint` is not enough: it speaks of calling the same server again, while failover calls another one.
 **Alternatives considered**:
 - Treating them like chat: rejected, with one retry a tool that fails after its work would run up to three times on two backends.
@@ -108,7 +109,7 @@ enum FrameEffect { Commit, Fail, End, Neutral }
 ### Seven SSE frame kinds, commit on content deltas only
 
 **Choice**: Classify every SSE frame as content delta, tool-call delta, role-only frame, keepalive frame, usage chunk, error frame or end marker. Content and tool-call deltas commit the attempt; the other kinds do not, and frames that arrive before commit are held rather than sent to the client. Reasoning text counts as content: reasoning models send it first, and both a Qwen and a Mistral model were observed doing so.
-**Rationale**: This mirrors the failover invariant directly: failover is legal only before the first content byte, and role-only or keepalive frames are not content. Keeping the classification in one place makes the commit point testable as a pure function.
+**Rationale**: This mirrors the failover invariant directly: failover is legal only before commit, and role-only or keepalive frames are not content. Keeping the classification in one place makes the commit point testable as a pure function.
 **Alternatives considered**:
 - Commit on the first frame of any kind: rejected, role-only frames arrive before content on most backends and would commit too early.
 - Commit on HTTP headers: rejected, headers say nothing about whether the backend will stream content.
@@ -160,9 +161,9 @@ flowchart LR
     OWN -->|only eligible backend| R
     M -->|tool listing, cached| CAP[capability constraints]
     CAP --> R
-    A -->|frame effects, usage| SM[failover state machine]
-    AA -->|frame effects| SM
-    M -->|frame effects| SM
+    A -->|effects, usage| SM[failover state machine]
+    AA -->|effects| SM
+    M -->|effects| SM
     R -->|ordered candidates| SM
     SM -->|start or cancel an attempt| T
 ```

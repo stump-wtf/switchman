@@ -41,7 +41,7 @@ Each inbound request span MUST have child spans for the stages that ran, in this
 
 #### Scenario: Failover across candidates
 
-- **WHEN** routing returns candidates `[vllm-main, ollama-fallback]` and the first attempt fails before its first content byte
+- **WHEN** routing returns candidates `[vllm-main, ollama-fallback]` and the first attempt fails before commit
 - **THEN** the request span has two attempt spans as children, one per attempt, both nested under the same request span
 
 ### Requirement: Decision Attributes
@@ -52,6 +52,11 @@ The decision MUST be recorded as span attributes: the ordered candidate list, th
 
 - **WHEN** `vllm-main` and `ollama-fallback` are configured, and `ollama-fallback` is not eligible because its context is shorter than the request's token estimate
 - **THEN** the routing span records the candidate list `[vllm-main]` and the rejection reason `context_length` for `ollama-fallback`, and the request span records `vllm-main` as the winner once it commits
+
+#### Scenario: Tool call that fails after it was sent
+
+- **WHEN** an MCP tool call that is not safe to repeat is sent to `a`, and `a` closes the connection without an answer
+- **THEN** the only attempt span has `switchman.committed` true, `switchman.commit.cause` `sending` and an `error.type`, and the winner is `a`
 
 #### Scenario: Winner after a failover
 
@@ -208,6 +213,7 @@ All concurrent operations MUST follow safe concurrency patterns:
 | `gen_ai.usage.input_tokens` | int | Exact input tokens, when the backend reports them |
 | `gen_ai.usage.output_tokens` | int | Exact output tokens, when the backend reports them |
 | `switchman.attempt.time_to_first_chunk` | double | Seconds from the start of this attempt to its first content or tool-call delta; streaming requests only |
-| `switchman.committed` | boolean | True once the first content byte was forwarded |
+| `switchman.committed` | boolean | True once this attempt committed ([ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-commit.md)), whatever the cause |
+| `switchman.commit.cause` | string | Why it committed: `content`, `answer` (an error of the backend's own) or `sending` (a request that is not safe to repeat); absent when it did not |
 | `switchman.upstream.trace_id` | string | Upstream trace id, when exposed |
 | `error.type` | string | Error class when the attempt ended in an error |
