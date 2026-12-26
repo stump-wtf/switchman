@@ -14,9 +14,9 @@ requires: [SPEC-0001]
 
 ## Overview
 
-switchman inspects and manages protocols through a pluggable framework ([ADR-0008](../../../adrs/ADR-0008-speak-the-internals-of-chat-mcp-and-a2a.md)). Every protocol is an **adapter** behind one interface, and every adapter runs over one shared HTTP transport, HTTP/1.1 or HTTP/2. The first three adapters are OpenAI-compatible `/v1/chat/completions`, MCP and A2A.
+switchman inspects and manages protocols through a pluggable framework ([ADR-0008](../../../adrs/ADR-0008-speak-the-internals-of-chat-mcp-and-a2a.md)). Every protocol is an **adapter** behind one interface, and every adapter runs over one shared HTTP transport, HTTP/1.1 or HTTP/2. The first three adapters all carry client traffic and are built in this order: OpenAI-compatible `/v1/chat/completions`, A2A, MCP.
 
-An adapter turns its protocol into neutral terms. Requests become the content-free request view that policy and routing consume ([SPEC-0001](../request-routing/spec.md)). Response frames become effects that say when the first content arrives ([ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-first-content-byte.md)). A backend's MCP tool listing and an A2A agent card's skills become capability constraints, not mere labels.
+An adapter turns its protocol into neutral terms. Requests become the content-free request view that policy and routing consume ([SPEC-0001](../request-routing/spec.md)). Response frames become effects that say when the first content arrives ([ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-first-content-byte.md)). A backend's MCP tool listing becomes a capability constraint, not a mere label, and an A2A task stays with the agent that created it.
 
 ## Requirements
 
@@ -24,7 +24,7 @@ An adapter turns its protocol into neutral terms. Requests become the content-fr
 
 switchman MUST reach every protocol through one adapter interface. An adapter is compiled in, registered in the binary by name, and implements one or both halves:
 
-- **Traffic**: declares the routes it serves (method and path), reads a request into the request view and the content for classifiers, reads each response frame, changes a field for a backend, and writes an error in the protocol's own format.
+- **Traffic**: declares the routes it serves (method and path), reads a request into the request view and the content for classifiers, says whether the request is safe to repeat and which task it belongs to, reads each response frame, changes a field for a backend, and writes an error in the protocol's own format.
 - **Management**: discovers what a backend can do, as capability constraints, and refreshes it. Discovery belongs to the backend and not to a request, so a client that disconnects MUST NOT cancel it.
 
 The following rules apply to every adapter:
@@ -46,8 +46,8 @@ The following rules apply to every adapter:
 
 #### Scenario: Adapter without the traffic half
 
-- **WHEN** the MCP adapter implements only management and a client sends a request to `/mcp`
-- **THEN** no adapter declares the route and the client receives `404`
+- **WHEN** an adapter implements only management
+- **THEN** it declares no route, and a request for its protocol receives `404`
 
 ### Requirement: Shared HTTP Transport
 
@@ -56,6 +56,9 @@ The shell MUST own HTTP once for all adapters: the listener, the bearer token, t
 - The listener MUST accept HTTP/1.1 and HTTP/2 on the same port, with the same behaviour.
 - Without TLS there is no version negotiation. A client uses HTTP/2 only if it starts with it ("prior knowledge"), and switchman MUST use HTTP/1.1 to an `http://` backend unless that backend is configured for HTTP/2.
 - A reset HTTP/2 stream is a client disconnect for that request alone. Other requests on the same connection MUST continue.
+- The bearer token that a client presents to switchman MUST NOT be forwarded. A backend's own credentials come from its configuration.
+- A request with an `Origin` header MUST be rejected with `403` unless that origin is allowed. None is allowed by default. Otherwise any web page the user opens could start agents and tools through a loopback proxy that has no token.
+- A body in which a key that switchman reads appears twice MUST be rejected with `400`. Policy could otherwise judge one value while the backend uses the other.
 - Transports other than HTTP, such as MCP's stdio transport and WebSocket, are out of scope.
 
 #### Scenario: Controls apply to a new adapter
@@ -67,6 +70,16 @@ The shell MUST own HTTP once for all adapters: the listener, the bearer token, t
 
 - **WHEN** the same request is sent once over HTTP/1.1 and once over HTTP/2
 - **THEN** both reach the same adapter and produce the same request view
+
+#### Scenario: Web page calls a local tool
+
+- **WHEN** no token is configured and a page from `https://example.com` posts a tool call to `http://127.0.0.1:8080/mcp/home`
+- **THEN** the request is rejected with `403` and no backend is contacted
+
+#### Scenario: Tool name sent twice
+
+- **WHEN** a tool call contains `"name": "get_weather"` and `"name": "delete_all"` in the same object
+- **THEN** the request is rejected with `400` before policy runs
 
 #### Scenario: One of two HTTP/2 streams is cancelled
 
@@ -80,7 +93,7 @@ For each frame of a streamed response an adapter MUST return exactly one effect,
 | Effect | Meaning |
 |--------|---------|
 | commit | The first content for the client has arrived. Later commits change nothing |
-| fail | The backend reported a failure |
+| fail | The backend failed. An error that is the agent's or tool's answer is not a failure |
 | end | The response is complete |
 | neutral | None of these |
 
@@ -186,14 +199,85 @@ The MCP adapter MUST list a backend's tools over Streamable HTTP using `rmcp` in
 - **WHEN** a request defines a tool and a backend is a plain model server with no MCP server configured
 - **THEN** its tool constraint is unknown and the backend stays eligible
 
-### Requirement: A2A Agent Card Skills as Capability Constraint
+### Requirement: A2A Traffic
 
-The A2A adapter MUST read an agent's card using the `a2a-lf` core types (0.4.x; the client crate `a2a-client-lf` is on 0.3.x and depends on the same `a2a-lf` 0.4.x types) and MUST expose the card's declared skills as a capability constraint in the same shape as MCP tool listings, so routing can treat both uniformly. It uses A2A's JSON-RPC and HTTP+JSON bindings; the gRPC binding is not supported yet.
+The A2A adapter MUST serve each configured agent under `/a2a/{agent}`. `{agent}` is a name the operator gives to one or more backends. Backends with the same agent name are interchangeable: a new message can go to any of them, and they are failover candidates for each other. The adapter uses the `a2a-lf` core types (0.4.x; the client crate `a2a-client-lf` is on 0.3.x and depends on the same `a2a-lf` 0.4.x types).
 
-#### Scenario: Agent card parsed
+- `POST /a2a/{agent}` carries the JSON-RPC binding. The HTTP+JSON and gRPC bindings are not supported yet, and a backend that offers no JSON-RPC interface MUST be reported as a configuration error.
+- `GET /a2a/{agent}/.well-known/agent-card.json` returns the card of one of the agent's backends with these changes: `supportedInterfaces` lists only switchman's own endpoint, `securitySchemes` and `securityRequirements` describe switchman's bearer token, and `signatures` is removed because it no longer matches.
+- `SendMessage`, `SendStreamingMessage` and `CreateTaskPushNotificationConfig` are not safe to repeat and commit on sending ([SPEC-0001](../request-routing/spec.md)). All other methods are safe to repeat.
+- A JSON-RPC error with an HTTP status below 500 is the agent's answer. It commits and reaches the client unchanged.
+- The text parts of a message are the content for classifiers.
+- A client that disconnects ends the stream, not the task. Push notifications go from the agent straight to the client's webhook and do not pass through switchman.
 
-- **WHEN** switchman reads an A2A agent card declaring skills `summarize` and `translate`
-- **THEN** the agent's capability constraint contains both skills, and routing can match a request against them
+An A2A message does not name a skill. The client picks an agent by the skills in its card, so skills MUST NOT decide whether a backend is eligible.
+
+#### Scenario: New message, first agent down
+
+- **WHEN** backends `a` and `b` both serve agent `research`, `a` refuses connections and a client sends a new message to `/a2a/research`
+- **THEN** `b` receives the message
+
+#### Scenario: Agent fails after it received the message
+
+- **WHEN** `a` accepted the message and then closes the connection without an answer
+- **THEN** the client receives a JSON-RPC error and `b` is not contacted
+
+#### Scenario: Agent card
+
+- **WHEN** a client fetches the card of `research`
+- **THEN** it lists the backend's skills, and its only interface points at switchman
+
+### Requirement: Task Ownership
+
+An A2A task or context exists only on the backend that created it. The adapter MUST report the task and context IDs it reads in requests and responses, and the shell MUST remember for each agent which backend they belong to.
+
+- When the owner is known, it is the only eligible backend. When it is unavailable the request fails, and MUST NOT go to another backend.
+- When a task ID is not known, the request goes to the agent's backend if there is only one. Otherwise the client receives `TaskNotFoundError`.
+- When only a context ID is given and it is not known, the message is routed like a new one.
+- `ListTasks` without a known context MUST fail with `UnsupportedOperationError` when the agent has several backends.
+
+The table is held in memory, limited in size and age, and never written to disk. A restart forgets it.
+
+#### Scenario: Follow-up message
+
+- **WHEN** `b` created task `t1` and a client sends another message for `t1`
+- **THEN** only `b` is a candidate, whatever the router prefers
+
+#### Scenario: Restart with two backends
+
+- **WHEN** switchman restarts and a client asks for task `t1` of an agent with two backends
+- **THEN** the client receives `TaskNotFoundError` and no backend is contacted
+
+#### Scenario: Restart with one backend
+
+- **WHEN** switchman restarts and the agent has one backend
+- **THEN** the request is forwarded and answered as before
+
+### Requirement: MCP Traffic
+
+The MCP adapter MUST serve each configured MCP server under `POST /mcp/{server}`. `{server}` is a name the operator gives to one or more interchangeable backends. Requests are forwarded as received: tools are not renamed and the listings of different servers are not merged.
+
+- The adapter carries MCP revision `2026-07-28`, which has no sessions. A request for another revision MUST be rejected with `UnsupportedProtocolVersionError`.
+- The method and tool name MUST be read from the body. A request whose `Mcp-Method` or `Mcp-Name` header says something else MUST be rejected with `HeaderMismatch` before policy runs.
+- A backend whose tool listing is known to lack the called tool is not eligible.
+- `tools/call` is not safe to repeat and commits on sending, unless the backends' listing marks the tool with `readOnlyHint: true`. All other methods are safe to repeat.
+- A JSON-RPC error with an HTTP status below 500, or a tool result with `isError`, is the server's answer. It commits and reaches the client unchanged.
+- Tool arguments MUST NOT appear in the request view and are not given to classifiers.
+
+#### Scenario: Tool call
+
+- **WHEN** backends `a` and `b` both serve `home`, only `b` lists the tool `lights_off`, and a client calls it at `/mcp/home`
+- **THEN** `b` receives the call and `a` is recorded as `missing_tool`
+
+#### Scenario: Read-only tool fails over
+
+- **WHEN** a tool is marked `readOnlyHint: true` and the first backend closes the connection before it answers
+- **THEN** the call is sent to the next backend
+
+#### Scenario: Header and body disagree
+
+- **WHEN** a request has the header `Mcp-Name: get_weather` and calls `delete_all` in its body
+- **THEN** it is rejected with `HeaderMismatch` and no backend is contacted
 
 ### Requirement: Request Body Size Limit
 
@@ -268,11 +352,14 @@ switchman is a loopback-or-LAN homelab proxy: it listens on `127.0.0.1:8080` by 
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
 | POST | /v1/chat/completions | Required | Chat completions proxy. Auth is required whenever a token is configured; without a token the proxy only starts on a loopback address, where the endpoint is open |
+| POST | /a2a/{agent} | Required | A2A messages and task requests, same rule for the token |
+| GET | /a2a/{agent}/.well-known/agent-card.json | Required | The agent's card, same rule for the token |
+| POST | /mcp/{server} | Required | MCP requests, same rule for the token |
 | GET | /healthz | Public | Health check: required for load balancer and uptime probes, which cannot hold tokens; exposes only liveness, no configuration or content |
 
 ### Authentication
 
-The token is the `auth.token` setting of [SPEC-0006](../configuration/spec.md). When it is configured, every request to a route that an adapter declares, today `/v1/chat/completions`, MUST present it (for example `Authorization: Bearer <token>`); a missing or wrong token MUST be rejected before routing. When no token is configured, the proxy MUST refuse to start on a non-loopback address, so the open endpoint is reachable from the host alone. The authenticated identity, when one is established, feeds the request view (`switchman.auth.identity`).
+The token is the `auth.token` setting of [SPEC-0006](../configuration/spec.md). When it is configured, every request to a route that an adapter declares MUST present it (for example `Authorization: Bearer <token>`); a missing or wrong token MUST be rejected before routing. When no token is configured, the proxy MUST refuse to start on a non-loopback address, so the open endpoint is reachable from the host alone. The authenticated identity, when one is established, feeds the request view (`switchman.auth.identity`).
 
 ### Rate Limiting
 
@@ -293,11 +380,11 @@ All endpoints that accept request bodies MUST enforce size limits. Default limit
 
 ### CSRF Protection
 
-State-changing endpoints (POST `/v1/chat/completions`) use token auth in a header, not cookies, so the classic cookie-based CSRF vector does not apply: a cross-site form post cannot attach an `Authorization` header, and switchman sets no session cookies. When no token is configured, CSRF protection is delegated to network placement (loopback only); this is an accepted trade-off for the homelab posture and is revisited if switchman grows cookie-based auth.
+All routes use token auth in a header, not cookies, so a cross-site form post cannot attach credentials. That does not protect a proxy without a token: a page in the user's browser can still send a request to a loopback address. The `Origin` rule of the shared transport closes this for every adapter, which matters most for A2A and MCP because their requests can start agents and tools.
 
 ### Redirect Validation
 
-switchman performs no HTTP redirects with user-supplied URLs in this capability: upstream backends are operator-configured, not request-derived, and the response path streams backend frames through without rewriting locations. If a future capability adds redirects (for example an A2A registry hop), the redirect target MUST be validated against the configured backend allowlist and open redirects MUST NOT be permitted.
+switchman performs no HTTP redirects with user-supplied URLs in this capability: upstream backends are operator-configured, not request-derived, and the response path streams backend frames through without rewriting locations. If a future capability adds redirects, the redirect target MUST be validated against the configured backend allowlist and open redirects MUST NOT be permitted.
 
 ## Implementation Notes
 

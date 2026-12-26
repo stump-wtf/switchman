@@ -15,14 +15,16 @@ The adapters' output feeds the request view consumed by policy and routing ([SPE
 - Parse `/v1/chat/completions` into a request view: model, stream flag, message roles and count, tool definitions, prompt token estimate.
 - Classify SSE frames (content deltas, tool-call deltas, role-only, keepalive, usage, error, end marker) precisely enough to drive the commit point.
 - Record exact backend-reported token usage when present.
-- Harvest MCP tool listings and A2A agent-card skills as routing capability constraints.
+- Carry A2A and MCP traffic from clients, with the same token, policy and trace as chat.
+- Never run an agent's or a tool's work twice because of a retry.
+- Use MCP tool listings as a routing constraint, and keep an A2A task with its owner.
 - Forward unknown request fields unchanged so backend-specific knobs keep working.
 
 ### Non-Goals
 
-- Serving MCP or A2A to clients; switchman is an MCP client and an A2A client, not a server for either protocol. The framework leaves room for it: the two adapters would gain a traffic half.
+- Being an MCP server or an agent. switchman forwards requests to backends that are; it does not merge several into one.
 - Transports other than HTTP, and adapters loaded at run time.
-- A full OpenAI API surface: only `/v1/chat/completions` and `/healthz` in this capability.
+- A full OpenAI API surface: only `/v1/chat/completions`.
 - Tokenizer-accurate prompt estimation; the estimate is a heuristic, exact counts come from backend usage reports.
 
 ## Decisions
@@ -40,9 +42,8 @@ trait ProtocolAdapter: Send + Sync {
 
 trait Traffic: Send + Sync {
     fn routes(&self) -> Vec<Route>;
-    fn read_request(&self, head: &Head, body: &[u8])
-        -> Result<(RequestView, Content), ProtocolError>;
-    fn read_frame(&self, frame: &[u8]) -> (FrameEffect, Option<Usage>);
+    fn read_request(&self, head: &Head, body: &[u8]) -> Result<Parsed, ProtocolError>;
+    fn read_frame(&self, frame: &[u8]) -> Reading;
     fn rewrite(&self, body: &[u8], edit: &Edit) -> Result<Vec<u8>, ProtocolError>;
     fn error_body(&self, failure: &Failure) -> Vec<u8>;
 }
@@ -52,14 +53,41 @@ trait Management: Send + Sync {
         -> BoxFuture<'a, Result<Capabilities, ProtocolError>>;
 }
 
+struct Parsed { view: RequestView, content: Content, safe_to_repeat: bool, owned_by: Vec<OwnerKey> }
+struct Reading { effect: FrameEffect, usage: Option<Usage>, owner_keys: Vec<OwnerKey> }
 enum FrameEffect { Commit, Fail, End, Neutral }
 ```
 
-**Rationale**: The traffic half is synchronous and does no I/O, so it can be tested on recorded bytes. The management half is the only one that talks to a backend, and it is handed the client to do it with. An adapter can start with one half, as MCP and A2A do. The shell translates `Commit`, `Fail` and `End` to the state machine's `FirstContent`, `UpstreamError` and `Completed`.
+**Rationale**: The traffic half is synchronous and does no I/O, so it can be tested on recorded bytes. The management half is the only one that talks to a backend, and it is handed the client to do it with. An adapter can have one half only, as chat does today: it learns nothing from backends yet. The adapter reports owner keys, such as an A2A task ID, but the shell keeps the table, so adapters stay free of state. The shell translates `Commit`, `Fail` and `End` to the state machine's `FirstContent`, `UpstreamError` and `Completed`.
 **Alternatives considered**:
-- One flat trait: rejected, MCP and A2A would have to stub out every traffic method.
+- One flat trait: rejected, an adapter with one half would have to stub out the other.
 - One handler per protocol without a trait: rejected, authentication, limits and cancellation would be written once per protocol, and protocol types would reach routing and policy.
 - Plugins loaded at run time: rejected, for the same reasons as for routers ([ADR-0005](../../../adrs/ADR-0005-pluggable-routing-returns-ordered-candidates.md)).
+
+### One path per agent and per MCP server
+
+**Choice**: `/a2a/{agent}` and `/mcp/{server}`, where the operator gives the name. Backends that share a name are replicas and failover candidates for each other.
+**Rationale**: The client has to say which agent it wants, and an A2A message has no field for it: skills appear only in agent cards. For MCP, the specification leaves tool names unique only within one server and advises proxies that merge servers to rename tools. With a path each, every request is forwarded as sent, and resources and prompts work without extra code.
+**Alternatives considered**:
+- One merged A2A endpoint that picks an agent by skill: rejected, nothing in the request names the skill.
+- One merged MCP endpoint: rejected for now. It is convenient for clients, but needs renaming and merged listings. It can be added later as another route.
+
+### Requests that act commit when they are sent
+
+**Choice**: The adapter marks each request as safe to repeat or not. One that is not commits when sending starts ([ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-first-content-byte.md)).
+**Rationale**: A2A says that agents MAY detect a repeated message, so switchman cannot rely on it. For MCP the listing can mark a tool as read-only, and only then is a repeated call harmless. `idempotentHint` is not enough: it speaks of calling the same server again, while failover calls another one.
+**Alternatives considered**:
+- Treating them like chat: rejected, with one retry a tool that fails after its work would run up to three times on two backends.
+- Asking the operator to mark each tool: rejected for now, the listing already carries the hint and unmarked tools are treated as unsafe.
+
+### Task ownership lives in memory
+
+**Choice**: The shell keeps a limited table from task and context ID to backend, filled from responses.
+**Rationale**: switchman has no database, and IDs stay as the agent issued them.
+**Alternatives considered**:
+- Writing the backend's name into the IDs: rejected. It would survive a restart, but push notifications go from the agent straight to the client and would carry the original ID.
+- Asking every backend who has the task: possible after a restart, since `GetTask` only reads. Left open.
+- A file or database: rejected, switchman has none.
 
 ### One HTTP transport, both versions
 
@@ -85,9 +113,9 @@ enum FrameEffect { Commit, Fail, End, Neutral }
 - Commit on the first frame of any kind: rejected, role-only frames arrive before content on most backends and would commit too early.
 - Commit on HTTP headers: rejected, headers say nothing about whether the backend will stream content.
 
-### Capability constraints, not labels, for tools and skills
+### Capability constraints, not labels, for tools
 
-**Choice**: An MCP backend's tool listing and an A2A agent card's declared skills are exposed as capability constraints: structured data routing matches against, alongside health and latency snapshots.
+**Choice**: An MCP backend's tool listing is exposed as a capability constraint: structured data routing matches against, alongside health and latency snapshots.
 **Rationale**: A request that defines tools a backend cannot serve should be constrained away from that backend, which is a routing decision, not a classification label. Constraints feed the eligibility step of [SPEC-0001](../request-routing/spec.md), which runs before every router.
 **Alternatives considered**:
 - Labels only: rejected, labels are advisory and would let routing pick a backend that structurally cannot serve the request.
@@ -106,6 +134,7 @@ enum FrameEffect { Commit, Fail, End, Neutral }
 **Rationale**: Homelab users run vendor builds with vendor knobs; dropping or altering an unknown field would silently change backend behaviour. Parsing unknown fields into ordinary JSON values is not enough: in a test with `serde_json`, the integer `12345678901234567890123` came back as `1.2345678901234568e+22` and `1e-2` as `0.01`. As raw text both came back unchanged.
 **Alternatives considered**:
 - Always forwarding the received bytes: rejected, a backend may need another `model` name.
+- Letting a repeated key pass: rejected. The map silently keeps the last value, while a backend may use the first, so policy and backend could see different tool names. Typed `serde` structs refuse a repeated field; the map needs its own check.
 - `#[serde(flatten)]` with a map of raw values: does not work, `serde` refuses to read raw values through `flatten`. The typed structs therefore read the known fields from the map instead.
 - Editing the received bytes in place: rejected for now. It would also keep field order, but needs a parser that reports positions.
 
@@ -119,25 +148,31 @@ flowchart LR
     T <--> M
     T <--> AA
     subgraph FW[adapter framework]
-        A["chat adapter: traffic"]
-        M["MCP adapter: management, rmcp"]
-        AA["A2A adapter: management, a2a-lf"]
+        A["chat adapter"]
+        AA["A2A adapter, a2a-lf"]
+        M["MCP adapter, rmcp"]
     end
     A -->|request view| R[policy and routing]
-    A -->|frame effects| SM[failover state machine]
-    A -->|usage| U[usage recorder]
+    AA -->|request view, agent| R
+    M -->|request view, server, tool| R
+    AA -->|task and context IDs| OWN[task ownership, in memory]
+    OWN -->|only eligible backend| R
     M -->|tool listing, cached| CAP[capability constraints]
-    AA -->|agent card skills, cached| CAP
     CAP --> R
+    A -->|frame effects, usage| SM[failover state machine]
+    AA -->|frame effects| SM
+    M -->|frame effects| SM
     R -->|ordered candidates| SM
     SM -->|start or cancel an attempt| T
 ```
 
-The transport carries bytes for every adapter. The chat adapter turns requests into a request view and backend frames into effects and usage; the MCP and A2A adapters discover capabilities out of band and hand them to routing as constraints. Everything past the framework is protocol-neutral.
+The transport carries bytes for every adapter. Each adapter turns requests into a request view and backend frames into effects. The A2A and MCP adapters also read agent cards and tool listings from the backends, outside any request. Everything past the framework is protocol-neutral.
 
 ## Risks / Trade-offs
 
-- **The interface is designed with one traffic protocol** → The second one will show what is missing, most likely for long-running work such as A2A tasks. The invented protocol in the contract tests catches chat-specific assumptions early, but does not replace a real second protocol.
+- **The interface is designed before any adapter exists** → A2A is built second and is its first real test. The invented protocol in the contract tests catches chat-specific assumptions earlier.
+- **A failed agent or tool call reaches the client more often than a failed chat request** → Intended. The client decides whether to try again.
+- **A tool may be marked read-only and not be** → The hint comes from a backend the operator configured, so it is trusted. A wrong hint can run a tool twice.
 - **SDKs can drift apart on `reqwest`** → One client can be shared only while both SDKs use the same major version. A split shows up as a compile error, not at run time.
 - **HTTP/2 puts many requests on one connection** → Losing it fails several attempts at once. The circuit breaker should count that as one failure.
 - **SSE dialects differ across backends** → The parser classifies by frame shape (delta content, tool calls, comments, usage object), not by backend; each backend's dialect is exercised in tests against the real server where feasible.
@@ -147,8 +182,9 @@ The transport carries bytes for every adapter. The chat adapter turns requests i
 
 ## Open Questions
 
-- How a protocol that keeps working after the response ends, such as an A2A task that is polled later, stays with the backend that started it.
+- How an agent card gets switchman's address when it runs behind a TLS proxy. It probably needs a setting for the public URL.
+- Whether to find a task's owner after a restart by asking every backend with `GetTask`.
+- Whether to carry MCP revision `2025-11-25`, whose sessions would need the same ownership table keyed by `Mcp-Session-Id`, and A2A's HTTP+JSON binding.
 - Which built-in heuristic to use for the prompt token estimate (chars-per-token, tokeniser-lite, or per-backend calibration), and whether to expose it as configuration.
-- Whether the A2A adapter should act as a registry (caching and serving agent cards beyond routing), which [ADR-0008](../../../adrs/ADR-0008-speak-the-internals-of-chat-mcp-and-a2a.md) leaves open.
 - Whether MCP listings should be refreshed on a timer, on backend health changes, or only at startup.
 - Whether `/v1/chat/completions` should accept a `stream_options`-style usage request knob from clients, or always ask backends for usage.
