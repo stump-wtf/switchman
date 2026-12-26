@@ -2,12 +2,16 @@
 
 ## Context
 
-switchman proxies OpenAI-compatible traffic to local model servers (vLLM, Ollama, llama.cpp) and must understand three protocols internally ([ADR-0008](../../../adrs/ADR-0008-speak-the-internals-of-chat-mcp-and-a2a.md)): `/v1/chat/completions`, MCP and A2A. The parsed result feeds the request view consumed by policy and routing ([SPEC-0001](../request-routing/spec.md)), and the SSE parser decides when the first content byte arrives, which is the commit point of the failover state machine ([ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-first-content-byte.md)). The stack is `tokio` + `axum`, hand-written `serde` types for `/v1/chat`, `rmcp` for MCP (implements revision `2026-07-28`, compatible with `2025-11-25`) and the official `a2aproject/a2a-rs` crates for A2A (`a2a-lf` 0.4.x core types, `a2a-client-lf` 0.3.x client).
+switchman proxies OpenAI-compatible traffic to local model servers (vLLM, Ollama, llama.cpp) and must also understand MCP and A2A. More protocols will follow, so [ADR-0008](../../../adrs/ADR-0008-speak-the-internals-of-chat-mcp-and-a2a.md) makes protocol inspection and management a pluggable framework: one adapter interface over one shared HTTP transport.
+
+The adapters' output feeds the request view consumed by policy and routing ([SPEC-0001](../request-routing/spec.md)) and the commit point of the failover state machine ([ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-first-content-byte.md)). The stack is `tokio` + `axum`, hand-written `serde` types for `/v1/chat`, `rmcp` for MCP (implements revision `2026-07-28`, compatible with `2025-11-25`) and the official `a2aproject/a2a-rs` crates for A2A (`a2a-lf` 0.4.x core types, `a2a-client-lf` 0.3.x client). None of this is implemented yet.
 
 ## Goals / Non-Goals
 
 ### Goals
 
+- Add a protocol by adding one adapter, with no change to the core, routers, policy, classifiers or tracing.
+- Solve HTTP once: versions, authentication, limits, timeouts and cancellation are the same for every protocol.
 - Parse `/v1/chat/completions` into a request view: model, stream flag, message roles and count, tool definitions, prompt token estimate.
 - Classify SSE frames (content deltas, tool-call deltas, role-only, keepalive, usage, error, end marker) precisely enough to drive the commit point.
 - Record exact backend-reported token usage when present.
@@ -16,11 +20,54 @@ switchman proxies OpenAI-compatible traffic to local model servers (vLLM, Ollama
 
 ### Non-Goals
 
-- Serving MCP or A2A to clients; switchman is an MCP client and an A2A client, not a server for either protocol.
+- Serving MCP or A2A to clients; switchman is an MCP client and an A2A client, not a server for either protocol. The framework leaves room for it: the two adapters would gain a traffic half.
+- Transports other than HTTP, and adapters loaded at run time.
 - A full OpenAI API surface: only `/v1/chat/completions` and `/healthz` in this capability.
 - Tokenizer-accurate prompt estimation; the estimate is a heuristic, exact counts come from backend usage reports.
 
 ## Decisions
+
+### One adapter interface with two halves
+
+**Choice**: One trait per adapter, with an optional traffic half and an optional management half. This sketch compiles; names may change when it is implemented:
+
+```rust
+trait ProtocolAdapter: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn traffic(&self) -> Option<&dyn Traffic> { None }
+    fn management(&self) -> Option<&dyn Management> { None }
+}
+
+trait Traffic: Send + Sync {
+    fn routes(&self) -> Vec<Route>;
+    fn read_request(&self, head: &Head, body: &[u8])
+        -> Result<(RequestView, Content), ProtocolError>;
+    fn read_frame(&self, frame: &[u8]) -> (FrameEffect, Option<Usage>);
+    fn rewrite(&self, body: &[u8], edit: &Edit) -> Result<Vec<u8>, ProtocolError>;
+    fn error_body(&self, failure: &Failure) -> Vec<u8>;
+}
+
+trait Management: Send + Sync {
+    fn discover<'a>(&'a self, backend: &'a Backend, http: &'a SharedClient)
+        -> BoxFuture<'a, Result<Capabilities, ProtocolError>>;
+}
+
+enum FrameEffect { Commit, Fail, End, Neutral }
+```
+
+**Rationale**: The traffic half is synchronous and does no I/O, so it can be tested on recorded bytes. The management half is the only one that talks to a backend, and it is handed the client to do it with. An adapter can start with one half, as MCP and A2A do. The shell translates `Commit`, `Fail` and `End` to the state machine's `FirstContent`, `UpstreamError` and `Completed`.
+**Alternatives considered**:
+- One flat trait: rejected, MCP and A2A would have to stub out every traffic method.
+- One handler per protocol without a trait: rejected, authentication, limits and cancellation would be written once per protocol, and protocol types would reach routing and policy.
+- Plugins loaded at run time: rejected, for the same reasons as for routers ([ADR-0005](../../../adrs/ADR-0005-pluggable-routing-returns-ordered-candidates.md)).
+
+### One HTTP transport, both versions
+
+**Choice**: `axum` serves HTTP/1.1 and HTTP/2 on one port, and one `reqwest` client holds the connection pool to the backends. Adapters receive that client and never build one.
+**Rationale**: Both SDKs accept a ready-made client: a test program that hands one `reqwest` 0.13 client to `rmcp` 3.17.0 and to both bindings of `a2a-client-lf` 0.3.1 compiles. A second test ran `axum` 0.8.9 without TLS: one port served both versions, and cancelling one of two HTTP/2 streams on a connection stopped only that request.
+**Alternatives considered**:
+- Each SDK with its own client: rejected, it makes separate pools, timeouts and TLS settings, and a request could bypass the limits.
+- HTTP/1.1 only: rejected, gRPC-based protocols such as A2A's gRPC binding need HTTP/2.
 
 ### Hand-written serde types for /v1/chat
 
@@ -66,22 +113,33 @@ switchman proxies OpenAI-compatible traffic to local model servers (vLLM, Ollama
 
 ```mermaid
 flowchart LR
-    C[Client] -->|POST /v1/chat/completions| A[chat adapter]
-    A -->|request view| R[routing, SPEC-0001]
-    A -->|SSE frames| P[SSE parser]
-    P -->|content/tool-call delta commits| SM[failover state machine]
-    P -->|usage chunk| U[usage recorder]
-    M[MCP adapter, rmcp] -->|tool listing, cached| CAP[capability constraints]
-    AA[A2A adapter, a2a-lf] -->|agent card skills| CAP
+    C[Client] <-->|HTTP/1.1 or HTTP/2| T[shared HTTP transport]
+    T <-->|HTTP/1.1 or HTTP/2| B[backends: model servers, MCP servers, agents]
+    T <--> A
+    T <--> M
+    T <--> AA
+    subgraph FW[adapter framework]
+        A["chat adapter: traffic"]
+        M["MCP adapter: management, rmcp"]
+        AA["A2A adapter: management, a2a-lf"]
+    end
+    A -->|request view| R[policy and routing]
+    A -->|frame effects| SM[failover state machine]
+    A -->|usage| U[usage recorder]
+    M -->|tool listing, cached| CAP[capability constraints]
+    AA -->|agent card skills, cached| CAP
     CAP --> R
     R -->|ordered candidates| SM
-    SM -->|attempt to winner| B[backend: vLLM / Ollama]
+    SM -->|start or cancel an attempt| T
 ```
 
-The chat adapter turns bytes into a request view; the SSE parser turns backend frames into commit decisions and usage; the MCP and A2A adapters harvest capabilities out-of-band and hand them to routing as constraints.
+The transport carries bytes for every adapter. The chat adapter turns requests into a request view and backend frames into effects and usage; the MCP and A2A adapters discover capabilities out of band and hand them to routing as constraints. Everything past the framework is protocol-neutral.
 
 ## Risks / Trade-offs
 
+- **The interface is designed with one traffic protocol** → The second one will show what is missing, most likely for long-running work such as A2A tasks. The invented protocol in the contract tests catches chat-specific assumptions early, but does not replace a real second protocol.
+- **SDKs can drift apart on `reqwest`** → One client can be shared only while both SDKs use the same major version. A split shows up as a compile error, not at run time.
+- **HTTP/2 puts many requests on one connection** → Losing it fails several attempts at once. The circuit breaker should count that as one failure.
 - **SSE dialects differ across backends** → The parser classifies by frame shape (delta content, tool calls, comments, usage object), not by backend; each backend's dialect is exercised in tests against the real server where feasible.
 - **`a2a-lf` (0.4.x) and `a2a-client-lf` (0.3.x) are on different minors** → They share core types today, since the client depends on `a2a-lf ^0.4.4`. Upgrade them together so a new `a2a-lf` minor does not split the types.
 - **Stale capability caches** → Listings are cached per backend with a refresh path; a failed refresh keeps the last known listing and records the failure, so routing sees staleness explicitly.
@@ -89,6 +147,7 @@ The chat adapter turns bytes into a request view; the SSE parser turns backend f
 
 ## Open Questions
 
+- How a protocol that keeps working after the response ends, such as an A2A task that is polled later, stays with the backend that started it.
 - Which built-in heuristic to use for the prompt token estimate (chars-per-token, tokeniser-lite, or per-backend calibration), and whether to expose it as configuration.
 - Whether the A2A adapter should act as a registry (caching and serving agent cards beyond routing), which [ADR-0008](../../../adrs/ADR-0008-speak-the-internals-of-chat-mcp-and-a2a.md) leaves open.
 - Whether MCP listings should be refreshed on a timer, on backend health changes, or only at startup.
