@@ -46,9 +46,9 @@ does not need.
 A router is a pure function from (request view, labels, a snapshot passed by value) to an
 ordered list of candidates. The snapshot holds each backend's health, latency and number
 of requests in flight. Each candidate names a backend and carries the reason it was
-chosen. The state machine (ADR-0002) then walks that list: it tries
-candidates in order, moving to the next one or giving up only while in `Attempting`, and
-commits on the first content byte.
+chosen. The state machine (ADR-0002) then walks that list: it tries candidates in order,
+and moves to the next one or gives up only while in `Attempting`. Once it commits to a
+backend, the rest of the list is not used.
 
 Why ordered candidates separate routing from the failover state machine:
 
@@ -168,12 +168,11 @@ flowchart LR
     R -->|ordered candidates<br/>backend + reason| SM[failover state machine]
     SM -->|Routing| SM
     SM -->|"Attempting(n): try next candidate<br/>or give up"| SM
-    SM -->|"Committed(backend): first content byte"| OUT[stream to client]
+    SM -->|"Committed(backend)"| OUT[stream to client]
 ```
 
 ## More Information
 
 * ADR-0001: pure decision core behind a thin async shell (this router lives in the core).
-* ADR-0002: failover only before the first content byte (the state machine this list
-  feeds).
+* ADR-0002: failover only before commit (the state machine this list feeds).
 * SPEC-0001 implements this decision.

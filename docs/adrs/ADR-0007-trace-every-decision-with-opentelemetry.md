@@ -52,7 +52,8 @@ Spans for each request:
 Attributes recorded for a decision:
 
 * candidates: the ordered candidate list the routers returned
-* winner: the backend that committed (first content byte forwarded)
+* winner: the backend that committed, and what made it commit: content, an error answer of
+  its own, or the sending of a request that is not safe to repeat (ADR-0002)
 * policy result: allow, deny (with reason) or error
 * why each loser lost: the reason attached to each candidate, and for failed attempts in
   `Attempting`, what ended them (backend error, circuit breaker, retry budget, timeout)
@@ -152,7 +153,7 @@ sequenceDiagram
         B-->>S: response / SSE, upstream trace id
         Note over S: record upstream trace id
     end
-    S-->>C: streamed response (commit at first content byte)
+    S-->>C: response of the backend that committed
     S->>O: export spans
 ```
 

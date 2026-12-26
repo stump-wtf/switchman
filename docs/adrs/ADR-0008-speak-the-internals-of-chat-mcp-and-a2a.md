@@ -69,7 +69,7 @@ adapter may implement either or both:
 |---|---|---|
 | Inspect traffic | Declare the routes it serves | Method and path |
 | Inspect traffic | Read the request | The content-free request view, the content for classifiers only, whether the request is safe to repeat, and the task it belongs to |
-| Inspect traffic | Read each response frame | Whether the frame commits, fails, ends the response or does none of these (ADR-0002), and any usage |
+| Inspect traffic | Read each frame of a streamed response, or the body of any other | Whether it is the first content, an error answer of the backend's own, a failure, the end or none of these, and any usage and task IDs |
 | Inspect traffic | Change a field for a backend, or write an error | Bytes in the protocol's own format |
 | Manage backends | Discover what a backend can do, and refresh it | Capability constraints, such as the tools it has |
 
@@ -77,7 +77,18 @@ Everything after an adapter is protocol-neutral. The core sees request views, la
 capability constraints and state machine events, never a protocol type. Two adapters MUST
 NOT declare the same route; an overlap is a startup error, not a matter of order.
 
-Adapters do not make decisions. They do not choose a backend, retry, or read policy.
+Adapters do not make decisions. They do not choose a backend, retry, or read policy. The
+shell turns what they report into the events of the state machine (ADR-0002):
+
+| Event | The shell reports it when |
+|---|---|
+| `Commit` | it starts to send a request that the adapter marked as not safe to repeat |
+| `Commit` | the adapter says that a frame is the first content |
+| `Commit`, then `Completed` | the adapter says that a frame or an error response is the backend's own error answer |
+| `Commit` | the first body byte of a successful response that is not streamed arrives |
+| `UpstreamError` | the adapter says that a frame or an error response is a failure, the connection cannot be made or breaks, or the attempt times out before commit |
+| `Completed` | the adapter says that a frame ends the response, or the body of a successful response that is not streamed ends |
+| `Skipped` | the circuit breaker is open when an attempt is due |
 
 ### The first three adapters
 
@@ -127,7 +138,7 @@ All three carry client traffic in the first version. They are built in this orde
 * Good, because the official SDKs track the MCP and A2A specifications.
 * Bad, because switchman now holds state about tasks. After a restart it no longer knows
   which of several backends has a task, and the client is told that the task is not found.
-* Bad, because the request view and the four frame effects have to fit every protocol. A
+* Bad, because the request view and the few response effects have to fit every protocol. A
   protocol with a new concept, such as a long-running A2A task, may force them to grow.
 * Bad, because adding an adapter requires rebuilding the binary, as with routers.
 * Bad, because a shared connection pool ties the SDKs together: they must agree on the major
@@ -139,9 +150,10 @@ All three carry client traffic in the first version. They are built in this orde
 
 Confirmed by SPEC-0005 (protocol-adapters). One set of contract tests runs against every
 adapter that is registered: no content in the request view, no frame that commits before
-the first content, errors in the protocol's own format, and no connection outside the
-shared transport. A test adapter for an invented protocol is registered in the tests, and passes
-through routing, policy and tracing without a change to any of them.
+the first content or an error answer, errors in the protocol's own format, and no
+connection outside the shared transport. A test adapter for an invented protocol is
+registered in the tests, and passes through routing, policy and tracing without a change to
+any of them.
 
 ## Pros and Cons of the Options
 
@@ -225,16 +237,15 @@ flowchart TD
     end
     fw -->|request view| CAND
     fw -->|tools a backend lacks, task owner| CAND
-    fw -->|frame effects as events| SM
+    fw -->|response effects as events| SM
     T <-->|HTTP/1.1 or HTTP/2| B[backends: model servers, MCP servers, agents]
 ```
 
 ## More Information
 
 * ADR-0001: the core stays pure; adapters and the transport live in the shell.
-* ADR-0002: failover only before the first content byte, and commit on sending for requests
-  that are not safe to repeat. An adapter says what a request or frame is; the state machine
-  decides what follows from it.
+* ADR-0002: failover only before commit, and the three causes of commit. An adapter says
+  what a request, frame or error response is; the state machine decides what follows from it.
 * ADR-0005: pluggable routing returns an ordered candidate list. Eligibility and the
   capability match and cost-aware routers consume what adapters report.
 * ADR-0006: classifiers are the only consumer of the content an adapter reads.
