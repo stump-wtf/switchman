@@ -50,8 +50,8 @@ The decision MUST be recorded as span attributes: the ordered candidate list, th
 
 #### Scenario: Candidate list and rejection reasons
 
-- **WHEN** `vllm-main` and `ollama-fallback` are configured, and `ollama-fallback` is not eligible because its tool listing lacks a tool the request defines
-- **THEN** the routing span records the candidate list `[vllm-main]` and the rejection reason `missing_tool` for `ollama-fallback`, and the request span records `vllm-main` as the winner once it commits
+- **WHEN** `vllm-main` and `ollama-fallback` are configured, and `ollama-fallback` is not eligible because its context is shorter than the request's token estimate
+- **THEN** the routing span records the candidate list `[vllm-main]` and the rejection reason `context_length` for `ollama-fallback`, and the request span records `vllm-main` as the winner once it commits
 
 #### Scenario: Winner after a failover
 
@@ -191,7 +191,7 @@ All concurrent operations MUST follow safe concurrency patterns:
 | Attribute | Type | Notes |
 |---|---|---|
 | `switchman.candidates` | string[] | Ordered candidate backend names |
-| `switchman.candidate.rejections` | any | Backends that were not eligible, with the reason, e.g. `[{"backend":"ollama-fallback","reason":"missing_tool"}]` |
+| `switchman.candidate.rejections` | any | Backends that were not eligible, with the reason, e.g. `[{"backend":"ollama-fallback","reason":"context_length"}]` |
 
 **Attempt span (one per attempt)**
 
