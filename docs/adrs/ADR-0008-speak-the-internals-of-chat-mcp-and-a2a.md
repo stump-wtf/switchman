@@ -2,117 +2,180 @@
 status: proposed
 date: 2026-12-25
 decision-makers: [joestump]
-related: [ADR-0005]
+related: [ADR-0002, ADR-0005, ADR-0006]
 ---
 
-# ADR-0008: Speak the internals of /v1/chat, MCP and A2A
+# ADR-0008: Pluggable protocol adapters over one HTTP transport
 
 ## Context and Problem Statement
 
-Switchman must understand the internals of three protocols to route well: OpenAI-
-compatible `/v1/chat`, MCP and A2A. A proxy that only shoves bytes cannot do cost-aware
-routing, tool-capability matching or skill-based routing. The question is which type
-libraries to use for each protocol, and exactly what the router reads from each.
+Switchman must understand the internals of the protocols it carries to route well. A
+proxy that only shoves bytes cannot do cost-aware routing, tool-capability matching or
+skill-based routing. Three protocols matter now: OpenAI-compatible `/v1/chat`, MCP and
+A2A. More will follow, and the existing ones keep changing: MCP published three revisions
+in 2025 and another in 2026.
+
+All of them run over HTTP/1.1 or HTTP/2. They differ in what a message means, not in how
+it travels. How does switchman inspect and manage several protocols without building each
+one into the router?
 
 ## Decision Drivers
 
-* `/v1/chat` is the core workload: SSE streaming proxy, with token cost and tool
+* Adding or upgrading a protocol must not change the decision core, a router, a policy or
+  the tracing code.
+* Connections, HTTP versions, authentication, body limits, timeouts and cancellation are
+  the same problem for every protocol and must be solved once.
+* `/v1/chat` is the core workload: an SSE streaming proxy, with token cost and tool
   definitions visible in the payload.
-* MCP backend tool listings are a routing constraint, not merely a label (decision 8 in
-  the brief).
-* A2A routing happens on the skills an agent card declares; the router can act as a
-  registry.
+* MCP tool listings and A2A agent-card skills are routing constraints, not merely labels.
 * The official Rust SDKs exist and are maintained upstream: `rmcp` for MCP, and
   `a2aproject/a2a-rs` for A2A.
 
 ## Considered Options
 
-* Hand-written `/v1/chat` types plus the official `rmcp` and `a2a-lf` crates
+* A framework of pluggable protocol adapters over one shared HTTP transport
+* Each protocol wired directly into the shell
 * A multi-provider LLM client crate that normalises away the protocol
-* Treating all three as opaque byte streams
+* Treating every protocol as an opaque byte stream
 
 ## Decision Outcome
 
-Chosen option: "hand-written `/v1/chat` types plus the official `rmcp` and `a2a-lf`
-crates", because each protocol then has real types the router can read, without betting
-the whole routing model on one normalising crate's opinion of what the protocols mean.
+Chosen option: "a framework of pluggable protocol adapters over one shared HTTP
+transport", because the protocols share everything below the message and nothing above it.
+One interface at that line keeps each protocol's rules in one place and the rest of
+switchman free of them.
 
-The `/v1/chat` types are hand-written with `serde`. There is no A2A alternative worth
-listing beyond the official SDK and hand-rolling, and hand-writing the chat types keeps
-them exact: fields switchman cares about map one-to-one onto the wire format.
+### The transport is shared
 
-What the router reads from each protocol, and what it does with it:
+The shell owns HTTP once, for every adapter: the listener, HTTP/1.1 and HTTP/2, the bearer
+token, the body limit, the connection pool to the backends, timeouts, cancellation and
+`traceparent`. An adapter never opens a socket. If an SDK needs an HTTP client, the
+adapter passes it the shared one. Without TLS there is no version negotiation, so HTTP/2 is
+used only by a client that starts with it and to a backend that is configured for it.
 
-* `/v1/chat` (hand-written serde types):
-  * Parse the request for model, message roles, tool definitions and token estimates;
-    these feed the request view that routers and CEL policy see.
-  * Parse SSE `usage` chunks for exact cost; cost-aware routing (ADR-0005) uses these
-    figures instead of estimates alone.
-* MCP (`rmcp`, official Rust SDK, client role):
-  * Use the client to learn a backend's tool listing.
-  * Treat the tool listing as a routing constraint: a backend that does not expose the
-    required tools is not a candidate, not merely deprioritised. This holds whichever
-    router is configured (ADR-0005).
-  * Treat a missing listing as unknown, not as empty: a plain model server has no tool
-    listing and stays a candidate.
-* A2A (`a2a-lf` 0.4.x core types + `a2a-client-lf` 0.3.x client, from the official
-  `a2aproject/a2a-rs`):
-  * Read the skills an agent card declares.
-  * Route on those skills; the router can act as a registry of agents and their skills.
+HTTP is also the boundary of the framework. MCP's stdio transport and WebSocket protocols
+are out of scope.
+
+### The adapter interface
+
+An adapter is an implementation of one trait, compiled in and registered in the binary by
+name, like routers (ADR-0005) and classifiers (ADR-0006). It has two halves, and an
+adapter may implement either or both:
+
+| Half | Job | What it returns |
+|---|---|---|
+| Inspect traffic | Declare the routes it serves | Method and path |
+| Inspect traffic | Read the request | The content-free request view, plus the content for classifiers only |
+| Inspect traffic | Read each response frame | Whether the frame commits, fails, ends the response or does none of these (ADR-0002), and any usage |
+| Inspect traffic | Change a field for a backend, or write an error | Bytes in the protocol's own format |
+| Manage backends | Discover what a backend can do, and refresh it | Capability constraints, such as tools and skills |
+
+Everything after an adapter is protocol-neutral. The core sees request views, labels,
+capability constraints and state machine events, never a protocol type. Two adapters MUST
+NOT declare the same route; an overlap is a startup error, not a matter of order.
+
+Adapters do not make decisions. They do not choose a backend, retry, or read policy.
+
+### The first adapters
+
+| Adapter | Types | Reads traffic | Manages backends |
+|---|---|---|---|
+| `/v1/chat` | Hand-written `serde` types | Model, message roles, tool definitions, token estimate; SSE deltas and exact `usage` | Nothing yet |
+| MCP | `rmcp`, the official SDK, client role | Not yet | Tool listing |
+| A2A | `a2a-lf` 0.4.x types and `a2a-client-lf` 0.3.x, the official SDK | Not yet | Skills an agent card declares |
+
+* The chat types are hand-written so that the fields switchman cares about map one-to-one
+  onto the wire format.
+* A tool listing is a routing constraint: a backend that does not expose the required
+  tools is not a candidate, not merely deprioritised. This holds whichever router is
+  configured (ADR-0005). A missing listing is unknown, not empty: a plain model server has
+  no tool listing and stays a candidate.
+* Skills work the same way, and the router can act as a registry of agents and their
+  skills.
+* Carrying MCP or A2A traffic from clients is not part of the first version. It means
+  implementing the other half of an existing adapter, not changing the framework.
 
 ### Consequences
 
-* Good, because routing decisions rest on real protocol data: tools, skills, roles,
-  token counts and exact usage.
-* Good, because the official SDKs track the specs, so switchman does not own protocol
-  conformance for MCP or A2A.
-* Bad, because three type systems (hand-written plus two crates) means three sets of
-  structs to keep in step with upstream changes.
-* Neutral, because the A2A crates carry different minor versions but share one set of
-  core types (see Risks).
+* Good, because a new protocol is one adapter and one registration line. The core, the
+  routers, policy and tracing stay as they are.
+* Good, because authentication, limits, timeouts and cancellation behave the same for every
+  protocol.
+* Good, because routing decisions rest on real protocol data: tools, skills, roles, token
+  counts and exact usage.
+* Good, because the official SDKs track the MCP and A2A specifications.
+* Bad, because the request view and the four frame effects have to fit every protocol. A
+  protocol with a new concept, such as a long-running A2A task, may force them to grow.
+* Bad, because adding an adapter requires rebuilding the binary, as with routers.
+* Bad, because a shared connection pool ties the SDKs together: they must agree on the major
+  version of the HTTP client.
+* Neutral, because adapters live in the shell and are not verified (ADR-0001). Reading a
+  frame is a pure function, so it can be tested on recorded traffic.
 
 ### Confirmation
 
-Confirmed by SPEC-0005 (protocol-adapters). Tests assert that a `/v1/chat` request
-yields the expected request-view fields, that an MCP tool listing becomes a candidate
-filter, and that an A2A agent card's skills reach the router.
+Confirmed by SPEC-0005 (protocol-adapters). One set of contract tests runs against every
+adapter that is registered: no content in the request view, no commit before the first
+content, errors in the protocol's own format, and no connection outside the shared
+transport. A test adapter for an invented protocol is registered in the tests, and passes
+through routing, policy and tracing without a change to any of them.
 
 ## Pros and Cons of the Options
 
-### Hand-written `/v1/chat` types plus official `rmcp` and `a2a-lf`
+### A framework of pluggable protocol adapters over one shared HTTP transport
 
-Serde types for chat, `rmcp` for MCP, `a2a-lf` plus `a2a-client-lf` for A2A.
+One trait, one transport. Hand-written types for chat, `rmcp` and the `a2a-lf` crates behind
+the other two adapters.
 
-* Good, because each protocol's internals are available as typed data exactly where the
-  router needs them.
-* Good, because `rmcp` implements MCP spec `2026-07-28` and is compatible with
-  `2025-11-25`.
-* Good, because the A2A crates are the official `a2aproject/a2a-rs`, Apache-2.0.
-* Bad, because maintaining three type surfaces is more work than one.
+* Good, because each protocol's internals are available as typed data exactly where they
+  are needed, and nowhere else.
+* Good, because it is the pattern already chosen for routers and classifiers.
+* Good, because the SDKs allow it: the MCP client and both A2A bindings in `a2a-client-lf`
+  accept a ready-made `reqwest::Client`.
+* Good, because MCP `2026-07-28` helps intermediaries: on HTTP, clients repeat the method and
+  the tool name in the `Mcp-Method` and `Mcp-Name` headers, so that a proxy can route without
+  parsing the body.
+* Bad, because the interface is designed with one traffic protocol implemented, so it will
+  need a revision when the second one arrives.
+
+### Each protocol wired directly into the shell
+
+Three separate code paths, each with its own handler and client.
+
+* Good, because it is the least code for the first protocol.
+* Bad, because authentication, limits, timeouts, cancellation and tracing are written three
+  times and drift apart.
+* Bad, because protocol types leak into routing and policy, and every new protocol touches
+  all of them.
 
 ### A multi-provider LLM client crate that normalises away the protocol
 
 One crate presents all providers as a single normalized request/response model.
 
-* Good, because one API to code against across providers.
+* Good, because there is one API to code against across providers.
 * Bad, because normalisation is lossy: tool listings, agent-card skills and SSE `usage`
   details are exactly the internals switchman routes on, and a normaliser decides which
   survive.
 * Bad, because the routing model would bend to the crate's abstractions instead of the
   protocols'.
 
-### Treating all three as opaque byte streams
+### Treating every protocol as an opaque byte stream
 
 Parse nothing; forward bytes and hope.
 
-* Good, because the simplest proxy imaginable.
+* Good, because it is the simplest proxy imaginable.
 * Bad, because cost-aware routing, capability match and skill routing all become
   impossible: there are no typed fields to read.
-* Bad, because SSE frame semantics (role-only and keepalive frames vs. content deltas)
+* Bad, because SSE frame semantics (role-only and keepalive frames against content deltas)
   are needed for the commit rule in ADR-0002 anyway.
 
 ## Risks
 
+* A2A has three standard bindings: JSON-RPC, HTTP+JSON, and gRPC, which requires HTTP/2.
+  `a2a-client-lf` 0.3.1 ships the first two; gRPC is in the separate `a2a-grpc` crate, which
+  has not been checked against the shared transport.
+* On HTTP/2 many requests share one connection, so losing it fails several attempts at once.
+  A circuit breaker that counts failures should count that as one.
 * The A2A pair is on different minors, `a2a-lf` 0.4.4 and `a2a-client-lf` 0.3.1, but the
   two agree on core types: `a2a-client-lf` 0.3.1 depends on `a2a-lf ^0.4.4`, and Cargo
   resolves both to a single `a2a-lf` 0.4.4. A later `a2a-lf` 0.5 would split the types, so
@@ -122,25 +185,36 @@ Parse nothing; forward bytes and hope.
 
 ```mermaid
 flowchart TD
+    CL[client] <-->|HTTP/1.1 or HTTP/2| T
     subgraph shell[switchman shell]
-        CH["/v1/chat: hand-written serde types<br/>model, roles, tools, token estimates<br/>SSE usage chunks -> exact cost"]
-        MCP[MCP: rmcp client<br/>backend tool listing]
-        A2A[A2A: a2a-lf + a2a-client-lf<br/>agent card skills]
+        T["shared HTTP transport<br/>listener, auth, limits, connection pool,<br/>timeouts, cancellation, traceparent"]
+        subgraph fw[protocol adapter framework]
+            CH["/v1/chat adapter<br/>hand-written types"]
+            MCP["MCP adapter<br/>rmcp"]
+            A2A["A2A adapter<br/>a2a-lf, a2a-client-lf"]
+            NEXT["next protocol"]
+        end
+        T <--> fw
     end
-    CH --> RV[request view]
-    MCP -->|tool listing as routing constraint| CAND[ordered candidates]
-    A2A -->|skills| CAND
-    RV --> CAND
-    CAND --> SM[failover state machine<br/>commit at first content byte]
+    subgraph core[decision core, protocol-neutral]
+        CAND[eligible backends and router] --> SM[failover state machine]
+    end
+    fw -->|request view| CAND
+    fw -->|capability constraints: tools, skills| CAND
+    fw -->|frame effects as events| SM
+    T <-->|HTTP/1.1 or HTTP/2| B[backends: model servers, MCP servers, agents]
 ```
 
 ## More Information
 
-* ADR-0005: pluggable routing returns an ordered candidate list (capability match and
-  cost-aware routers consume this data).
-* ADR-0002: failover only before the first content byte (SSE frame semantics matter for
-  commit).
+* ADR-0001: the core stays pure; adapters and the transport live in the shell.
+* ADR-0002: failover only before the first content byte. An adapter says what a frame is;
+  the state machine decides what follows from it.
+* ADR-0005: pluggable routing returns an ordered candidate list. Eligibility and the
+  capability match and cost-aware routers consume what adapters report.
+* ADR-0006: classifiers are the only consumer of the content an adapter reads.
 * SPEC-0005 implements this decision.
-* `rmcp`: https://crates.io/crates/rmcp , https://modelcontextprotocol.io
-* A2A: https://crates.io/crates/a2a-lf , https://crates.io/crates/a2a-client-lf ,
-  https://github.com/a2aproject/a2a-rs , https://a2a-protocol.org
+* MCP: https://modelcontextprotocol.io/specification/2026-07-28/basic/transports ,
+  https://crates.io/crates/rmcp
+* A2A: https://a2a-protocol.org , https://crates.io/crates/a2a-lf ,
+  https://crates.io/crates/a2a-client-lf , https://github.com/a2aproject/a2a-rs
