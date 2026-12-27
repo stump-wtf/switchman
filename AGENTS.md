@@ -148,15 +148,18 @@ the config path.
   `process_*` gauges; it runs only when metrics are enabled.
 - The runtime is built by hand in `main` (`tokio::runtime::Builder`), not
   `#[tokio::main]`, so `--check-config` can return before any async setup.
-- Signal handling is Unix-only (`tokio::signal::ctrl_c`), and covers SIGINT
-  only; SIGTERM is not handled yet.
+- Signal handling is Unix-only (`tokio::signal::unix`): `shutdown` in `main.rs`
+  resolves on SIGINT or SIGTERM, and the `shutting down` line names the one
+  that arrived. `docker stop` sends SIGTERM.
 
 ## Testing
 
 - Unit tests are inline `#[cfg(test)]` modules in the file under test.
   `crates/switchman/tests/` holds integration tests that run the built binary
-  (`env!("CARGO_BIN_EXE_switchman")`) for what is about the process rather than
-  a function: today the `--check-config` exit codes and streams.
+  (`env!("CARGO_BIN_EXE_switchman")`) with a cleared environment, for what is
+  about the process rather than a function: the `--check-config` exit codes
+  and streams, and shutdown on SIGINT or SIGTERM. A test that needs the server
+  serving binds it to port 0 and reads the address from its `listening` line.
 - The process environment is global to the test binary, so tests that read or
   write `SWITCHMAN_*` take the module-level `ENV` mutex and carry a `SAFETY`
   comment on each `unsafe` env call. Follow that pattern for any new
@@ -166,7 +169,9 @@ the config path.
   they scrape the same settings as the binary.
 - Router tests drive the `Router` with `tower::ServiceExt::oneshot`; no socket
   is opened.
-- Log output is not asserted anywhere; verify formatting by running the binary.
+- `tests/shutdown.rs` asserts two log lines (`listening` and `shutting
+  down`); nothing else asserts log output, so verify other formatting by
+  running the binary.
 
 ## Decisions and specs
 

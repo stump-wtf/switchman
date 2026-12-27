@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
+use tokio::signal::unix::{SignalKind, signal};
 use tracing::info;
 
 #[derive(Parser)]
@@ -88,14 +89,26 @@ async fn serve(
         listener,
         server::router(&config.metrics.path, metrics).into_make_service(),
     )
-    .with_graceful_shutdown(shutdown())
+    .with_graceful_shutdown(async {
+        match shutdown().await {
+            Ok(signal) => info!(signal, "shutting down"),
+            Err(err) => {
+                tracing::error!(error = %err, "cannot listen for shutdown signals; exiting")
+            }
+        }
+    })
     .await
 }
 
-async fn shutdown() {
-    if tokio::signal::ctrl_c().await.is_err() {
-        tracing::error!("cannot listen for shutdown signals; exiting");
-        return;
-    }
-    info!(signal = "SIGINT or SIGTERM", "shutting down");
+/// Resolves with the name of the first shutdown signal to arrive, SIGINT or
+/// SIGTERM. `docker stop` sends SIGTERM, so both have to be caught for a
+/// container to drain instead of being killed after its grace period. Unix
+/// only, like the image the binary ships in.
+async fn shutdown() -> std::io::Result<&'static str> {
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(tokio::select! {
+        _ = interrupt.recv() => "SIGINT",
+        _ = terminate.recv() => "SIGTERM",
+    })
 }

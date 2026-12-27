@@ -21,6 +21,7 @@ metrics = "0.24"
 metrics-exporter-prometheus = "0.17"
 metrics-process = "2"
 tower = { version = "0.5", features = ["util"] }
+libc = "0.2"
 # Pinned to the Verus release that `make verify` expects: the verifier ships a
 # vstd of the same commit and rejects a mismatch. Bump both together.
 vstd = { git = "https://github.com/verus-lang/verus.git", tag = "release/0.2026.12.20.7c69201" }
