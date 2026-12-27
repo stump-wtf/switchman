@@ -64,8 +64,9 @@ Why ordered candidates separate routing from the failover state machine:
   state machine consumes the list the same way regardless of which router produced it.
 
 A router sees eligible backends only. Before it runs, the core leaves out every backend
-that policy does not permit (ADR-0004), that is unavailable, or that is known to lack the
-context length the request needs or the tool an MCP call names (ADR-0008). The tools a chat
+that policy does not permit (ADR-0004), that is unavailable, that is known to lack the
+context length the request needs or the tool an MCP call names (ADR-0008), or that does
+not serve the request's protocol or model. The tools a chat
 request defines are not checked: the client runs them. These checks do not depend on
 the router: exactly one router runs per request, so a check that lived in one of them
 would be missing from the others, and least-in-flight would offer an idle backend that

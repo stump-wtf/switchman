@@ -4,8 +4,10 @@
 
 [ADR-0005](../../../adrs/ADR-0005-pluggable-routing-returns-ordered-candidates.md) makes
 a router a pure function returning ordered candidates;
+[ADR-0009](../../../adrs/ADR-0009-keep-a-session-on-its-backend-with-a-soft-pin.md) lets
+a session pin reorder that list;
 [ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-commit.md) confines
-failover to the time before commit. [SPEC-0001](spec.md) specifies both
+failover to the time before commit. [SPEC-0001](spec.md) specifies all three
 for every protocol adapter. Everything that decides lives in the pure,
 synchronous decision core (ADR-0001); the async shell moves bytes and clocks.
 
@@ -19,6 +21,8 @@ arrives; labels come from [SPEC-0003](../classification/spec.md) and policy
 ### Goals
 
 - One ordered candidate list per request, with reasons, from a pure router.
+- Keep a session on the backend that holds its prompt cache, without letting the pin
+  override the router when that backend is much busier or fail a request.
 - A four-state machine whose transitions are pure and testable without a runtime.
 - Commit exactly when the first content arrives, the backend answers with an error of its
   own, or a request that is not safe to repeat is sent.
@@ -58,7 +62,10 @@ reason for each one left out. The router then gets a snapshot of the eligible on
 **Rationale**: exactly one router runs per request. A capability check inside the
 capability match router would be missing from the other four, while
 [ADR-0008](../../../adrs/ADR-0008-speak-the-internals-of-chat-mcp-and-a2a.md) says an MCP
-backend that lacks the called tool is never a candidate. The same holds for availability.
+backend that lacks the called tool is never a candidate. The same holds for availability,
+and for the model: a chat backend that does not list the request's `model` can never serve
+it, so a request for a model nobody serves fails once, with `model_not_found`, instead of
+spending an attempt on every backend.
 Giving the router only eligible backends makes the rule structural.
 
 Policy has to come first for balancing to work. In a model of 32 simultaneous requests
@@ -99,7 +106,7 @@ them first tried each backend once and then stayed on the fastest.
 
 **Choice**: the shell keeps one in-flight count per backend. With the least-in-flight
 router it takes a short lock, copies the counts, finds the eligible backends, calls the
-router, adds one to the first candidate and releases the lock. Policy has already run. A
+router, applies the session pin, adds one to the first candidate and releases the lock. Policy has already run. A
 guard value holds the reservation and gives it back when dropped, so cancellation
 releases it too.
 
@@ -118,6 +125,30 @@ one (median time to first token 8.5 s and 9.1 s); least-in-flight sent four to e
 - Counting when the attempt starts: rejected, see the measurement above.
 - Asking the backend for its queue length: rejected for now; it needs a poller per server
   type, and the answer is stale by the time it is used.
+
+### A session pin reorders the router's list
+
+**Choice**: after the router returns its list, a pure function in the core moves the
+session's pinned backend to the front, or to the end when it has at least
+`session.spill_in_flight` more requests in flight than the least busy candidate. The pin
+is written when an attempt commits. The table is in memory, bounded in size and age.
+
+**Rationale**: a backend keeps the prompt cache of the sessions it served, so a session
+that moves pays a re-prefill of its whole history. Applying the pin after the router
+keeps the router pure and unaware of sessions, and a pin that only reorders can neither
+fail a request nor offer a backend that eligibility left out.
+[ADR-0009](../../../adrs/ADR-0009-keep-a-session-on-its-backend-with-a-soft-pin.md) has
+the full argument.
+
+**Alternatives considered**:
+- A hard pin that makes the pinned backend the only eligible one: rejected, it ignores
+  load and needs a second rule for a backend that is down. Task ownership keeps that
+  shape because a task exists on one backend; a cache is only a hint.
+- Consistent hashing over the backends: rejected, it says where a session should go, not
+  where its cache is, and after a failover it would send every later turn back to be
+  re-prefilled.
+- No pinning: rejected, a session would move whenever the in-flight counts move, and
+  after a failover nothing would remember where it was served.
 
 ### State machine is an enum and a pure step function
 
@@ -219,11 +250,15 @@ reserve in one step.
 
 ### Terminal error is a sentinel variant
 
-**Choice**: `CandidatesExhausted { attempts }`, beside `NoEligibleBackend { reasons }`,
-`PolicyDenied`, `UpstreamAfterCommit` and `ClientCancelled`.
+**Choice**: `CandidatesExhausted { attempts }`, beside `ModelNotFound`, `NoEligibleBackend { reasons }`,
+`Overloaded`, `PolicyDenied`, `UpstreamAfterCommit` and `ClientCancelled`. For a chat request each one that reaches the client is written in OpenAI's error form, with the status and code of the requirement "Chat Errors in the OpenAI Form" in [SPEC-0001](spec.md).
 
 **Rationale**: clients and traces must tell "nobody answered" from "policy said no",
-and the failover record is what [SPEC-0004](../decision-tracing/spec.md) exports.
+and the failover record is what [SPEC-0004](../decision-tracing/spec.md) exports. The
+four chat cases are kept apart because they mean different things to a client: `404`
+says the model name is wrong everywhere, `503 no_eligible_backend` says the backends
+that serve it are all ineligible, `502` says they were tried and failed, and `503
+overloaded` says switchman itself is full.
 
 **Alternatives considered**:
 - A generic upstream error: rejected, it loses the per-attempt reasons.
@@ -245,6 +280,8 @@ sequenceDiagram
     P-->>S: allow + permitted backends
     S->>M: route(view, labels, permitted, snapshot)
     M-->>S: eligible backends in order: a, b
+    S->>M: apply the session pin, if the request has one (ADR-0009)
+    M-->>S: the same backends, reordered or unchanged
     Note over S,M: the request is in Routing until here
     S->>M: start(candidates, retries = 0)
     M-->>S: Attempting(0)
@@ -263,7 +300,8 @@ sequenceDiagram
 1. **Shell, before routing**: authentication, body limit, parse into the content-free
    request view, run classifiers.
 2. **Policy** (core, pure): allow or deny, and the backends the request may use.
-3. **Routing** (core, pure): find the eligible backends, then let the router order them.
+3. **Routing** (core, pure): find the eligible backends, let the router order them, then let
+   a session pin reorder them ([ADR-0009](../../../adrs/ADR-0009-keep-a-session-on-its-backend-with-a-soft-pin.md)).
 4. **State machine** (core, pure): walk the list.
 5. **Shell, upstream**: check the breaker, connect, classify frames, forward, record the outcome.
    After commit it is a byte pipe that still parses frames, for tracing only.
@@ -282,6 +320,7 @@ body byte, and an error status before that is an attempt failure.
 - **The token estimate is rough**: a request close to a backend's context length can be left out although it would fit. Accepted; the trace shows `context_length` as the reason.
 - **The core cannot tell a due attempt from a running one**: it would accept `Skipped` in both cases. The shell must report a skip only instead of an attempt, never during one.
 - **Loopback-only without a token**: LAN users must set a token. Accepted.
+- **A session waits for a busy backend**: below `session.spill_in_flight` the pinned backend stays first even when it is busier than another, so the request waits for its cache. Accepted; from the threshold on the pin spills and the session is re-prefilled once.
 
 ## Migration Plan
 
@@ -291,6 +330,6 @@ Greenfield; nothing to migrate.
 
 - Should there be a time limit for the first response to a request that committed when it was sent? A tool server that accepts the call and never answers holds the request until the client gives up. A limit could only return an error, not fail over.
 - Should a `503` or `429` to a request that is not safe to repeat allow failover? Usually the backend did nothing, but the status does not prove it. Today it goes to the client.
-- Defaults for the attempt timeout, retries per candidate and in-flight cap: the configuration specification ([SPEC-0006](../configuration/spec.md)) owns the keys; this specification fixes only that they exist.
+- Whether an A2A or MCP request can have a session: the pin key names the request's `model`, which those requests do not have, so a request without one has no key to look up.
 - What should a cost weight represent by default for local backends, which have no monetary price? The operator sets it today; the OpenTelemetry attempt traces may later suggest it.
 - Is a client-supplied `traceparent` trusted or always replaced? Belongs to [SPEC-0004](../decision-tracing/spec.md).

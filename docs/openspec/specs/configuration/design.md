@@ -2,7 +2,7 @@
 
 ## Context
 
-switchman follows the 12-factor model: one binary, configuration in the environment and an optional TOML file ([ADR-0003](../../../adrs/ADR-0003-layered-12-factor-configuration.md)). The first three layers are implemented on `main`: `crates/switchman/src/config.rs` builds a figment chain (defaults, optional TOML file, environment) and `crates/switchman/src/main.rs` wires clap (`--config`/`-c`, `--check-config`). Flags for single settings and the server that would use the configuration do not exist yet. The workspace pins `clap` 4 (derive, env), `figment` 0.10 (env, toml), `serde` 1 and `toml` 0.9. This design records why the chain looks the way it does and how future settings will extend it.
+switchman follows the 12-factor model: one binary, configuration in the environment and an optional TOML file ([ADR-0003](../../../adrs/ADR-0003-layered-12-factor-configuration.md)). The first three layers are implemented on `main`: `crates/switchman/src/config.rs` builds a figment chain (defaults, optional TOML file, environment) and `crates/switchman/src/main.rs` wires clap (`--config`/`-c`, `--check-config`). Flags for single settings and the server that would use the configuration do not exist yet. The keys for limits, routing, breakers, sessions, backends and the tracing switch are specified here and not implemented. The workspace pins `clap` 4 (derive, env), `figment` 0.10 (env, toml), `serde` 1 and `toml` 0.9. This design records why the chain looks the way it does and how future settings will extend it.
 
 ## Goals / Non-Goals
 
@@ -61,11 +61,20 @@ switchman follows the 12-factor model: one binary, configuration in the environm
 **Choice**: Configuration is resolved once at startup and held for the process lifetime. There is no reload, no admin API and no database.
 **Rationale**: A restart is the simplest correct way to apply a change, and it matches the single-binary homelab shape. File watching adds edge cases (partial reads, mid-stream reloads) that are not worth it yet.
 
+### Backends are an array of tables, in static priority order
+
+**Choice**: `[[backends]]` holds one table per backend: `name`, `url`, an optional secret `api_key`, and `models` as an array of `{ name, upstream, context_length }`. The order of the tables is the static priority order. Startup checks three things: names are unique, each `url` parses, and each backend has at least one model. An empty list is valid.
+**Rationale**: A TOML array of tables keeps its order, which static priority needs; a map from name to backend (`[backends.gpu-0]`) does not promise one, so it would need a separate priority list. One model can be listed under the name clients use and the `upstream` name its backend knows, so a client keeps one model name across backends that store it differently. The three checks are the mistakes a hand-edited file makes: a name typed twice, a URL without its scheme, a backend copied without its models. The empty list is valid so that a configuration can start with none and answer every chat request with `404` `model_not_found`.
+**Alternatives considered**:
+- A map from backend name to its fields: rejected, see above.
+- Checking backends at the first request: rejected, a configuration mistake must stop startup ([ADR-0003](../../../adrs/ADR-0003-layered-12-factor-configuration.md)).
+- Model names as a plain list of strings: rejected, a backend often knows a model by another name, and `context_length` is what eligibility reads.
+
 ## Architecture
 
 ```mermaid
 flowchart TD
-    D[built-in defaults<br/>listen=127.0.0.1:8080<br/>otel.endpoint=http://127.0.0.1:4317] --> F{figment chain}
+    D[built-in defaults<br/>listen=127.0.0.1:8080<br/>otel.endpoint=http://127.0.0.1:4318] --> F{figment chain}
     T[TOML file<br/>Toml::file_exact, when named] --> F
     E[environment<br/>SWITCHMAN_ prefix, __ nesting,<br/>CONFIG key filtered out] --> F
     L["flags<br/>--config selects the file layer,<br/>per-setting flags future"] --> F
@@ -81,13 +90,14 @@ The chain runs once in `main`; the resolved `Config` is the single source of tru
 ## Risks / Trade-offs
 
 - **Environment variables are strings** → figment parses each value before extraction, so `SWITCHMAN_LISTEN=9000` is a number and fails with an extraction error. Anything that parses as a string is accepted: `SWITCHMAN_LISTEN=garbage` passes `--check-config` today, because `listen` is a plain string and nothing checks that it is a socket address.
-- **A secret can leak through an error message** → figment prints the offending value in a type error, and an all-digit environment value arrives as a number. A token of digits would therefore fail startup and be printed. `auth.token` needs a type that accepts a number as text and hides its value in `Debug`, `Display` and serialization.
+- **A secret can leak through an error message** → figment prints the offending value in a type error, and an all-digit environment value arrives as a number. A token of digits would therefore fail startup and be printed. `auth.token` and a backend's `api_key` need one type that accepts a number as text and hides its value in `Debug`, `Display` and serialization.
 - **Strict keys break on upgrade** → Adding a key is backwards compatible; removing or renaming one is a breaking change that `--check-config` in CI catches before deployment.
 - **Process-global environment in tests** → The unit tests serialise access to `SWITCHMAN_*` variables with a mutex, since the environment is global to the test binary.
 
 ## Open Questions
 
-- Extending the schema for routing, policy, classifiers and backends, including the attempt timeout, retries per candidate, in-flight cap, the policy and classifier deadlines, and for each backend its protocol, its agent or MCP server name and its credentials: how the `routing`, `policy`, `classifiers` and `backends` sections will look (nested tables? arrays of backends? CEL expressions inline or in separate files?) is not decided. The current schema is deliberately minimal (`listen`, `otel.endpoint`) so the extension can be designed against real router behaviour rather than guessed.
+- Extending the schema for policy and classifiers, including the policy and classifier deadlines, and for each backend its protocol and its agent or MCP server name: how the `policy` and `classifiers` sections will look (nested tables? CEL expressions inline or in separate files?) is not decided, so that the extension can be designed against real behaviour rather than guessed. Routing, breakers, sessions, limits and the `[[backends]]` table are specified in this document.
+- How a `[[backends]]` entry is set from the environment: an array of tables has no natural variable name, and the index form (`SWITCHMAN_BACKENDS__0__NAME`) is awkward to write and breaks when the tables are reordered.
 - Whether per-setting flags (`--listen`, `--otel-endpoint`, ...) will be added, and which settings deserve them.
 - Whether `--check-config` should also validate values semantically (for example that `otel.endpoint` parses as a URL) beyond figment's type extraction.
-- Whether secrets (`auth.token`, later backend API tokens) may be set in the file, with file-permission guidance, or in the environment only.
+- Whether secrets (`auth.token` and a backend's `api_key`) may be set in the file, with file-permission guidance, or in the environment only.

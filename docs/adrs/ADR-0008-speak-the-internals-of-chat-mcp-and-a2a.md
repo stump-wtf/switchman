@@ -97,7 +97,7 @@ All three carry client traffic in the first version. They are built in this orde
 
 | | `/v1/chat` | A2A | MCP |
 |---|---|---|---|
-| Route | `/v1/chat/completions` | `/a2a/{agent}` | `/mcp/{server}` |
+| Route | `/v1/chat/completions`, and `GET /v1/models` | `/a2a/{agent}` | `/mcp/{server}` |
 | Types | Hand-written `serde` types | `a2a-lf` 0.4.x and `a2a-client-lf` 0.3.x, the official SDK | `rmcp`, the official SDK |
 | Reads from traffic | Model, message roles, tool definitions, token estimate; SSE deltas and exact `usage` | Method, agent, task and context ID | Method, server, tool name |
 | Candidates | Every eligible backend | Backends that serve the agent | Backends that serve the server and are not known to lack the tool |

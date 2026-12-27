@@ -48,6 +48,10 @@ Each inbound request span MUST have child spans for the stages that ran, in this
 
 The decision MUST be recorded as span attributes: the ordered candidate list, the winner, the policy result, the backends policy permitted when it limited them, and the reason each other backend lost or was never a candidate ([SPEC-0001](../request-routing/spec.md)). The winner is the backend that committed ([ADR-0007](../../../adrs/ADR-0007-trace-every-decision-with-opentelemetry.md)), not the first candidate, so it is recorded on the request span once known and left out when no backend committed. Concrete attribute names are listed in [Attribute Names](#attribute-names). Attributes MUST be set at span creation time when they are known, so sampling decisions can use them.
 
+A request that has a session, as session pinning in [SPEC-0001](../request-routing/spec.md) defines it, MUST also carry two attributes on its request span: `switchman.session.pin`, the outcome of the pin (`new`, `kept`, `spilled` or `unavailable`), and `switchman.session.id`, the first 16 hex digits of the SHA-256 of the session header's value. Both MUST be absent when the request has no session.
+
+No span MUST carry `lattice.eval.task_outcome`. switchman cannot know whether the task succeeded, so it leaves that attribute to whoever can.
+
 #### Scenario: Candidate list and rejection reasons
 
 - **WHEN** `vllm-main` and `ollama-fallback` are configured, and `ollama-fallback` is not eligible because its context is shorter than the request's token estimate
@@ -67,6 +71,21 @@ The decision MUST be recorded as span attributes: the ordered candidate list, th
 
 - **WHEN** policy evaluation denies the request
 - **THEN** the policy span records the deny result and the policy's reason, and the request span records the same policy result
+
+#### Scenario: Session kept on its backend
+
+- **WHEN** a request has a session whose pinned backend stays first, and the value of its session header is `session-1`
+- **THEN** the request span records `switchman.session.pin` `kept` and `switchman.session.id` `84097828fc31a8c8`
+
+#### Scenario: Request without a session
+
+- **WHEN** a request carries none of the headers that name a session
+- **THEN** the request span carries neither `switchman.session.pin` nor `switchman.session.id`
+
+#### Scenario: Task outcome is left to others
+
+- **WHEN** a request ends, whatever its outcome
+- **THEN** no span carries `lattice.eval.task_outcome`
 
 ### Requirement: Time to First Chunk
 
@@ -95,30 +114,45 @@ switchman MUST propagate `traceparent` to the upstream backend on every attempt 
 
 ### Requirement: OTLP Export to the Configured Endpoint
 
-Spans MUST be exported through OTLP to the endpoint named by `otel.endpoint` (see [SPEC-0006](../configuration/spec.md)), using the W3C trace context propagator as the global text-map propagator. Export runs in the background; span export MUST NOT block the request path, and export failures MUST NOT fail a request: a request's outcome is decided by routing and the backend alone.
+Spans MUST be exported as OTLP in JSON, posted over HTTP to `{otel.endpoint}/v1/traces`, where `otel.endpoint` is named by [SPEC-0006](../configuration/spec.md) and defaults to `http://127.0.0.1:4318`. This is the only format: switchman MUST NOT export protobuf or gRPC, and MUST offer no setting for the format. The W3C trace context propagator MUST be the global text-map propagator. Export runs in the background; span export MUST NOT block the request path, and export failures MUST NOT fail a request: a request's outcome is decided by routing and the backend alone.
 
 #### Scenario: Endpoint configured
 
 - **WHEN** `otel.endpoint` is set to a reachable OTLP endpoint and a request completes
 - **THEN** the request trace is exported to that endpoint without adding synchronous latency to the request
 
+#### Scenario: One format, one path
+
+- **WHEN** a batch of spans is exported and `otel.endpoint` is `http://127.0.0.1:4318`
+- **THEN** it is one HTTP `POST` to `http://127.0.0.1:4318/v1/traces` with content type `application/json`, and nothing else is sent to the collector
+
 ### Requirement: Tracing Can Be Disabled Without Affecting Routing
 
-Tracing MUST be disableable through configuration alone. When tracing is disabled, routing, policy evaluation and failover behavior MUST be identical to the enabled case: the same candidates, the same winner, the same commit point.
+Tracing MUST be disableable through configuration alone, by the boolean `otel.enabled` of [SPEC-0006](../configuration/spec.md), which defaults to `true`. With `otel.enabled = false` switchman MUST install no exporter and MUST send nothing to `otel.endpoint`. When tracing is disabled, routing, policy evaluation and failover behavior MUST be identical to the enabled case: the same candidates, the same winner, the same commit point.
 
 #### Scenario: Tracing disabled
 
-- **WHEN** tracing is disabled in configuration and two identical requests are sent
-- **THEN** both requests are routed identically, and no spans are exported
+- **WHEN** `otel.enabled = false` is set and two identical requests are sent
+- **THEN** both requests are routed as in the enabled case, and no span leaves the process
+
+#### Scenario: Tracing on by default
+
+- **WHEN** no `otel` key is set and a request completes
+- **THEN** its spans are exported to `http://127.0.0.1:4318/v1/traces`
 
 ### Requirement: No Message Content in Span Attributes
 
-Span attributes MUST carry only the request view and the classifier labels. Raw message content MUST NOT appear in any span attribute. Classifier labels MAY be derived from content, but the content itself stays out of attributes.
+Span attributes MUST carry only the request view and the classifier labels. Raw message content MUST NOT appear in any span attribute. Classifier labels MAY be derived from content, but the content itself stays out of attributes. The raw value of a session header MUST NOT appear either, in an attribute or anywhere else switchman records: only its hash, `switchman.session.id`, is recorded.
 
 #### Scenario: Content-free attributes
 
 - **WHEN** a chat request with a long user message is traced
 - **THEN** the spans record message roles, counts and the token estimate, plus classifier labels, but not the message text
+
+#### Scenario: Session value stays out of the trace
+
+- **WHEN** a request whose session header has the value `s3cr3t` is traced and fails on every candidate
+- **THEN** no span, span event or log line holds `s3cr3t`, and the request span records `switchman.session.id` as `4e738ca5563c06cf`
 
 ### Requirement: Error Handling Standards
 
@@ -171,8 +205,10 @@ All concurrent operations MUST follow safe concurrency patterns:
 | `switchman.prompt.tokens` | int | Estimated prompt tokens (exact counts live on the attempt span) |
 | `switchman.tool.names` | string[] | Tool names defined in the request |
 | `switchman.auth.identity` | string | Authenticated identity, when one is established |
+| `switchman.session.id` | string | First 16 hex digits of the SHA-256 of the session header's value; absent when the request has no session. The raw value is recorded nowhere |
 | `gen_ai.response.time_to_first_chunk` | double | Seconds from the start of the request to the first content or tool-call delta, failed attempts included; streaming requests only |
 | `switchman.winner` | string | Backend that committed; absent when none did |
+| `switchman.session.pin` | string | What the session pin did ([ADR-0009](../../../adrs/ADR-0009-keep-a-session-on-its-backend-with-a-soft-pin.md)): `new`, `kept`, `spilled` or `unavailable`; absent when the request has no session |
 | `switchman.policy.result` | string | `allow`, `deny` or `error` |
 | `switchman.candidate.skips` | any | Candidates passed over without an attempt after routing, with the reason, e.g. `[{"backend":"ollama-fallback","reason":"circuit_open"}]` |
 

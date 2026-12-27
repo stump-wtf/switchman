@@ -2,7 +2,7 @@
 
 ## Context
 
-switchman's four pillars start with OpenTelemetry traces of every decision ([ADR-0007](../../../adrs/ADR-0007-trace-every-decision-with-opentelemetry.md)). A homelab user running vLLM, Ollama or llama.cpp needs to answer, from one trace: which classifier labels were produced, what policy said, which candidates routing returned, which backend won, and where the request went next. The decision core (`switchman-core`) is pure and synchronous ([ADR-0001](../../../adrs/ADR-0001-pure-decision-core-verified-with-verus.md)), so it returns decision data as values; the async shell (`switchman`) turns those values into spans. The stack is `tracing` + `opentelemetry` + `opentelemetry-otlp`, with one subscriber feeding both logs and traces. Tracing configuration lives in `otel.endpoint` per [SPEC-0006](../configuration/spec.md).
+switchman's four pillars start with OpenTelemetry traces of every decision ([ADR-0007](../../../adrs/ADR-0007-trace-every-decision-with-opentelemetry.md)). A homelab user running vLLM, Ollama or llama.cpp needs to answer, from one trace: which classifier labels were produced, what policy said, which candidates routing returned, which backend won, and where the request went next. The decision core (`switchman-core`) is pure and synchronous ([ADR-0001](../../../adrs/ADR-0001-pure-decision-core-verified-with-verus.md)), so it returns decision data as values; the async shell (`switchman`) turns those values into spans. The stack is `tracing` + `opentelemetry` + `opentelemetry-otlp`, with one subscriber feeding both logs and traces. Tracing configuration lives in `otel.endpoint` and `otel.enabled` per [SPEC-0006](../configuration/spec.md); spans leave as OTLP/JSON over HTTP.
 
 ## Goals / Non-Goals
 
@@ -11,7 +11,8 @@ switchman's four pillars start with OpenTelemetry traces of every decision ([ADR
 - One root span per inbound request, child spans per decision stage, so a single trace shows the whole decision path.
 - Attributes that record candidates, winner, policy result and per-loser rejection reasons.
 - W3C trace-context propagation to upstreams, with the upstream trace id recorded on the attempt span.
-- Export through OTLP to the configured endpoint, background, never on the request path.
+- Export as OTLP/JSON over HTTP to `{otel.endpoint}/v1/traces`, background, never on the request path.
+- Record a session on the request span by its outcome and a hash of its value, never by the value.
 - Tracing disableable without changing routing behavior.
 
 ### Non-Goals
@@ -60,10 +61,22 @@ switchman's four pillars start with OpenTelemetry traces of every decision ([ADR
 **Alternatives considered**:
 - Synchronous export per span: rejected, adds latency to every request including the streaming path.
 
+### OTLP/JSON over HTTP, and no other format
+
+**Choice**: Spans are encoded as OTLP JSON and posted to `{otel.endpoint}/v1/traces`. There is no protobuf, no gRPC and no setting for the format. The default endpoint is `http://127.0.0.1:4318`, the OTLP/HTTP port; the gRPC port was the earlier default.
+**Rationale**: The trace consumer reads OTLP/JSON over HTTP and nothing else, so a second format would be code that nothing can use. A format setting would be a setting with one valid answer: any other value would look right and deliver nothing, and the failure would be a collector that silently stays empty.
+**Alternatives considered**:
+- gRPC: rejected, it pulls a gRPC stack into the binary for a format nothing reads.
+- Protobuf over HTTP: rejected, for the same reason.
+- A setting for the format: rejected, see above.
+
 ### Disabling tracing changes nothing but telemetry
 
-**Choice**: Tracing is controlled by configuration alone (setting `otel.endpoint` to the empty string disables export; leaving it unset does not, because [SPEC-0006](../configuration/spec.md) gives it a default). When disabled, no spans are created or exported, and routing, policy and failover behave identically.
-**Rationale**: Users who do not run a collector should pay nothing, in latency or in behavior. Keeping the decision path identical means "tracing off" is never a second code path for correctness.
+**Choice**: Tracing is controlled by configuration alone, by the boolean `otel.enabled` of [SPEC-0006](../configuration/spec.md), which defaults to `true`. With `otel.enabled = false` no exporter is installed and nothing is sent; `otel.endpoint` is then not used. Routing, policy and failover behave identically.
+**Rationale**: Users who do not run a collector should pay nothing, in latency or in behavior. Keeping the decision path identical means "tracing off" is never a second code path for correctness. A switch of its own keeps "whether to send" apart from "where to send", so an endpoint can be configured before anything listens on it.
+**Alternatives considered**:
+- Disabling by setting `otel.endpoint` to the empty string: rejected, it overloads a location with a switch, and the default would have to say whether an empty string is allowed.
+- Always exporting and tolerating the errors: rejected, a user without a collector would get an export failure in the log for every batch.
 
 ## Architecture
 
@@ -72,7 +85,7 @@ sequenceDiagram
     participant C as Client
     participant S as switchman shell
     participant K as "switchman-core (pure)"
-    participant O as OTLP collector
+    participant O as OTLP/JSON collector
 
     C->>S: POST /v1/chat/completions (traceparent received)
     S->>S: start request span
@@ -91,7 +104,7 @@ sequenceDiagram
     end
     S->>S: record winner on request span
     S-->>C: response completes
-    S-)O: batch export (background, failures logged)
+    S-)O: POST otel.endpoint/v1/traces, OTLP/JSON (background, failures logged)
 ```
 
 The core call chain is synchronous and pure; span creation, attribute recording and propagation all happen in the shell around it.
@@ -102,12 +115,12 @@ The core call chain is synchronous and pure; span creation, attribute recording 
 - **GenAI conventions are still Development status** → Pin the attribute names in this spec so a conventions update is a deliberate change, not drift; revisit when the conventions stabilise.
 - **Upstream trace ids are not uniform across backends** → Record when exposed, omit otherwise; do not synthesize one.
 - **Export backpressure under load** → Batched pipeline with a bounded queue; drops are logged, never blocking the request path.
+- **JSON is larger than protobuf** → Accepted for the volume of a homelab: the batch queue is bounded, and a drop is logged.
 
 ## Open Questions
 
 - The OpenTelemetry GenAI semantic conventions were not checked for coverage of switchman's decision attributes. Whether they cover the router-specific data (candidates, winner, rejection reasons, policy result, commit point), or whether `switchman.*` names should replace parts of the `gen_ai.*` set, is unresolved. The conventions moved to their own repository (https://github.com/open-telemetry/semantic-conventions-genai) and are in Development status; a coverage audit against the current registry is needed before implementation freezes the attribute names. Every `gen_ai.*` name this specification uses was present in that registry on 2026-12-25; that says nothing about names it should use and does not. One case is known: the registry lists the usage and response attributes on the inference span, which is the request span here, while this specification records them per attempt. Copying the committed attempt's values to the request span would let existing dashboards find them.
 - Whether to opt into the GenAI content attributes (`gen_ai.input.messages`, `gen_ai.output.messages`) per deployment, given switchman's rule that attributes carry the request view and labels rather than message text.
-- Whether the request span should also carry `gen_ai.conversation.id` when a client supplies one, or whether that belongs to a future capability.
+- Whether the request span should also carry `gen_ai.conversation.id` when a client supplies one, or whether that belongs to a future capability. Since [ADR-0009](../../../adrs/ADR-0009-keep-a-session-on-its-backend-with-a-soft-pin.md) a session is recorded as `switchman.session.id`, a hash of the header's value; whether to repeat it under the GenAI name is not decided.
 - Is a client-supplied `traceparent` continued or replaced by a new root? The spec asks for one root span per request, which continuing a client trace would break. [SPEC-0001](../request-routing/spec.md) defers the question here.
-- Should export be on by default? `otel.endpoint` defaults to a local collector, so a user without one gets export failures in the log until they set it to the empty string.
 - Head sampling: rely entirely on the collector, or expose a sampler knob in `otel` config?

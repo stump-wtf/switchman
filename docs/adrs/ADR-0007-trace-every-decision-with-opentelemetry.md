@@ -57,8 +57,9 @@ Attributes recorded for a decision:
 * policy result: allow, deny (with reason) or error
 * why each loser lost: the reason attached to each candidate, and for failed attempts in
   `Attempting`, what ended them (backend error, circuit breaker, retry budget, timeout)
-* why a backend was never a candidate: not permitted by policy, unavailable, or lacking
-  the context length the request needs or the tool an MCP call names
+* why a backend was never a candidate: not permitted by policy, unavailable, lacking
+  the context length the request needs or the tool an MCP call names, or not serving
+  the request's model
 * the upstream trace id: read from the upstream response and recorded on the attempt
   span when there is one, so a user can jump from the router trace to the backend's
 
@@ -66,6 +67,17 @@ Context propagation: the shell sends `traceparent` upstream on every attempt, pe
 W3C trace context carried in the request headers. If the upstream honors it, the backend
 joins the same trace; if it returns its own trace id, that id is recorded as an attribute
 instead.
+
+Export: spans leave as OTLP in JSON, posted over HTTP to `{otel.endpoint}/v1/traces`, and
+in no other format. There is no protobuf, no gRPC and no setting for the format. The
+default endpoint is `http://127.0.0.1:4318`, the OTLP/HTTP port. `otel.enabled = false`
+installs no exporter (ADR-0003).
+
+The session: a request that names one gets two more attributes on its request span
+(ADR-0009). `switchman.session.pin` is what the pin did: `new`, `kept`, `spilled` or
+`unavailable`. `switchman.session.id` is the first 16 hex digits of the SHA-256 of the
+session header's value; the value itself is recorded nowhere. switchman never sets
+`lattice.eval.task_outcome`: it cannot know whether the task succeeded.
 
 Why not the alternatives: structured logs lose parent-child structure and the link to
 upstream traces; Prometheus metrics aggregate away the per-request detail a user needs to
@@ -83,12 +95,21 @@ common case for a homelab tool) gets no traces, defeating the first pillar.
   attribute list quietly loses information.
 * Bad, because OTLP export adds a network dependency; when the collector is down, traces
   are lost (logging still works through the same subscriber).
+* Bad, because JSON is larger on the wire than protobuf. Accepted: a homelab sends few
+  spans, and the batch queue is bounded.
+* Good, because a user has nothing to choose: one format, one path, and one switch,
+  `otel.enabled`, turns the whole thing off.
 
 ### Confirmation
 
 Confirmed by SPEC-0004 (decision-tracing). Tests assert that a request produces the five
 span kinds, that the decision attributes (candidates, winner, policy result, loser
-reasons) are present, and that `traceparent` is sent upstream on every attempt.
+reasons) are present, and that `traceparent` is sent upstream on every attempt. For a
+request with a session they assert that `switchman.session.pin` and
+`switchman.session.id` are on the request span and the raw value on no span; for one
+without a session, that neither attribute is. An export test asserts that a batch
+arrives as JSON at `{otel.endpoint}/v1/traces`, and that `otel.enabled = false` sends
+nothing.
 
 ## Pros and Cons of the Options
 
@@ -104,7 +125,7 @@ recorded as span attributes; upstream trace id recorded.
 * Good, because `tracing` + `opentelemetry` + `opentelemetry-otlp` is the decided stack;
   no second observability system is needed.
 * Bad, because it requires a collector endpoint to be useful end to end (configurable
-  via `SWITCHMAN_OTEL__ENDPOINT`).
+  via `SWITCHMAN_OTEL__ENDPOINT`, switched off by `SWITCHMAN_OTEL__ENABLED=false`).
 
 ### Structured logs only
 
@@ -140,7 +161,7 @@ Tracing behind a feature flag or plugin registration, off by default.
 sequenceDiagram
     participant C as client
     participant S as switchman shell
-    participant O as OTLP collector
+    participant O as OTLP/JSON collector
     participant B as backend (vLLM/Ollama)
     C->>S: request
     Note over S: span: request
@@ -154,13 +175,15 @@ sequenceDiagram
         Note over S: record upstream trace id
     end
     S-->>C: response of the backend that committed
-    S->>O: export spans
+    S->>O: POST otel.endpoint/v1/traces as OTLP/JSON
 ```
 
 ## More Information
 
 * ADR-0005: pluggable routing returns an ordered candidate list (the candidates and
   loser reasons recorded here come from it).
-* ADR-0003: layered configuration (`SWITCHMAN_OTEL__ENDPOINT` sets the collector).
-* SPEC-0004 implements this decision.
+* ADR-0003: layered configuration (`SWITCHMAN_OTEL__ENDPOINT` sets the collector,
+  `SWITCHMAN_OTEL__ENABLED=false` switches export off).
+* ADR-0009: keep a session on its backend with a soft pin (the two session attributes).
+* SPEC-0004 implements this decision; SPEC-0006 names the `otel.*` keys.
 * OpenTelemetry: https://opentelemetry.io

@@ -41,7 +41,7 @@ and key produced an error.
 In order of increasing precedence, later layers override earlier ones:
 
 1. **Built-in defaults**: `listen = "127.0.0.1:8080"`,
-   `otel.endpoint = "http://127.0.0.1:4317"`.
+   `otel.endpoint = "http://127.0.0.1:4318"`.
 2. **Optional TOML file**, named by `--config FILE` or `SWITCHMAN_CONFIG`. When
    a path is named the file must exist; a missing file is a startup error.
 3. **Environment**: prefix `SWITCHMAN_`, `__` for nesting, so

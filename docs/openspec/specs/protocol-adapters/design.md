@@ -24,7 +24,7 @@ The adapters' output feeds the request view consumed by policy and routing ([SPE
 
 - Being an MCP server or an agent. switchman forwards requests to backends that are; it does not merge several into one.
 - Transports other than HTTP, and adapters loaded at run time.
-- A full OpenAI API surface: only `/v1/chat/completions`.
+- A full OpenAI API surface: only `/v1/chat/completions` and `GET /v1/models`.
 - Tokenizer-accurate prompt estimation; the estimate is a heuristic, exact counts come from backend usage reports.
 
 ## Decisions
@@ -98,6 +98,14 @@ enum Effect { Commit, Answer, Fail, End, Neutral }
 - Each SDK with its own client: rejected, it makes separate pools, timeouts and TLS settings, and a request could bypass the limits.
 - HTTP/1.1 only: rejected, gRPC-based protocols such as A2A's gRPC binding need HTTP/2.
 
+### Headers are forwarded by exclusion
+
+**Choice**: The transport forwards every header of a request to its backend except the hop-by-hop fields, `Host`, `Content-Length`, `Authorization`, `Cookie` and `Origin`; and every header of a response to its client except the hop-by-hop fields, `Set-Cookie` and `Access-Control-*`. Hop-by-hop means `Connection`, every field that `Connection` names, and the fields that apply to one connection or one hop only: `Proxy-Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`, `Transfer-Encoding` and `Upgrade`.
+**Rationale**: Local model servers have vendor headers, and new ones appear with every release, so an allow list would be out of date before it was written and each new header would need a switchman release. The exclusions are the ones a proxy has to make. The client's credentials and cookies belong to switchman. `Origin` is what switchman's own CSRF rule reads, and a backend's CORS answer would undo it: `Access-Control-Allow-Origin: *` from a local server would tell a browser that any page may call switchman. The hop-by-hop fields describe one connection, and switchman ends the connection on both sides.
+**Alternatives considered**:
+- An allow list of forwarded headers: rejected, it drops vendor headers and needs a release for each new one.
+- Forwarding `Authorization` when a backend has no `api_key`: rejected, a client's token would reach a backend and hand it the credential that opens switchman.
+
 ### Hand-written serde types for /v1/chat
 
 **Choice**: Model the `/v1/chat/completions` request and SSE frames with hand-written `serde` structs, with unknown fields preserved (additive parsing).
@@ -113,6 +121,15 @@ enum Effect { Commit, Answer, Fail, End, Neutral }
 **Alternatives considered**:
 - Commit on the first frame of any kind: rejected, role-only frames arrive before content on most backends and would commit too early.
 - Commit on HTTP headers: rejected, headers say nothing about whether the backend will stream content.
+
+### Chat errors are split by status into answer and fail
+
+**Choice**: The chat adapter reads `400`, `413` and `422` from a backend as its answer, which commits the attempt, and every other non-`2xx` status, `3xx` included, as a failure, which fails over.
+**Rationale**: These three say that the request is wrong, and what is wrong with it is wrong everywhere: the same body sent to another backend is rejected the same way, and each retry would charge a failure to that backend's breaker until every backend is open. The others say something about the backend or the moment: a key that is not accepted there (`401`), a model it does not have under that name (`404`), no capacity (`429`, `503`), a fault (`5xx`). Another backend may answer.
+**Alternatives considered**:
+- Every non-`2xx` status fails: rejected, a request that is too large would be sent to every backend in turn and would open every breaker.
+- `404` as an answer: rejected, a backend answers `404` for a model name it does not know, and the next backend may serve it.
+- `401` as an answer: rejected, one backend's key can be wrong while the others' are right.
 
 ### Capability constraints, not labels, for tools
 
@@ -155,6 +172,7 @@ flowchart LR
         M["MCP adapter, rmcp"]
     end
     A -->|request view| R[policy and routing]
+    A -.->|GET /v1/models, answered from configuration| C
     AA -->|request view, agent| R
     M -->|request view, server, tool| R
     AA -->|task and context IDs| OWN[task ownership, in memory]
@@ -181,6 +199,7 @@ The transport carries bytes for every adapter. Each adapter turns requests into 
 - **`a2a-lf` (0.4.x) and `a2a-client-lf` (0.3.x) are on different minors** → They share core types today, since the client depends on `a2a-lf ^0.4.4`. Upgrade them together so a new `a2a-lf` minor does not split the types.
 - **Stale capability caches** → Listings are cached per backend with a refresh path; a failed refresh keeps the last known listing and records the failure, so routing sees staleness explicitly.
 - **Large bodies (base64 attachments)** → The 8 MiB default bound plus streaming parse; memory is bounded per request.
+- **A `400` that is about the backend** → A backend may answer `400` for a prompt that is too long for it, which another backend could serve. It is still an answer, so no other backend is tried. Eligibility leaves out backends known to be too short before routing, which covers the case the configuration knows.
 
 ## Open Questions
 

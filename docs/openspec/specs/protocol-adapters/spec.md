@@ -33,6 +33,7 @@ The following rules apply to every adapter:
 - An adapter MUST NOT choose a backend, retry, evaluate policy or decide to fail over.
 - A request view field that a protocol does not have MUST be absent, never filled with an invented value.
 - Two adapters that declare the same method and path MUST fail startup with an error that names both.
+- For the chat adapter, an error that switchman writes itself MUST be in OpenAI's error form, with the status and code that [SPEC-0001](../request-routing/spec.md) fixes for its case.
 
 #### Scenario: A new protocol
 
@@ -49,6 +50,11 @@ The following rules apply to every adapter:
 - **WHEN** an adapter implements only management
 - **THEN** it declares no route, and a request for its protocol receives `404`
 
+#### Scenario: Chat error in the chat form
+
+- **WHEN** a chat request names a `model` that no backend lists
+- **THEN** the client receives status `404` and a JSON body whose `error` object has the fields `message`, `type`, `param` and `code`, with `code` `model_not_found`
+
 ### Requirement: Shared HTTP Transport
 
 The shell MUST own HTTP once for all adapters: the listener, the bearer token, the body limit, the connection pool to the backends, timeouts, cancellation and `traceparent`. An adapter MUST NOT open a listener or a connection of its own. An SDK that needs an HTTP client MUST be given the shared one.
@@ -56,7 +62,9 @@ The shell MUST own HTTP once for all adapters: the listener, the bearer token, t
 - The listener MUST accept HTTP/1.1 and HTTP/2 on the same port, with the same behaviour.
 - Without TLS there is no version negotiation. A client uses HTTP/2 only if it starts with it ("prior knowledge"), and switchman MUST use HTTP/1.1 to an `http://` backend unless that backend is configured for HTTP/2.
 - A reset HTTP/2 stream is a client disconnect for that request alone. Other requests on the same connection MUST continue.
-- The bearer token that a client presents to switchman MUST NOT be forwarded. A backend's own credentials come from its configuration.
+- To the backend, the shell MUST forward the client's headers except the hop-by-hop ones, `Host`, `Content-Length`, `Authorization`, `Cookie` and `Origin`. The bearer token that a client presents to switchman is therefore not forwarded. A backend's own credentials come from its configuration, the `api_key` of [SPEC-0006](../configuration/spec.md).
+- To the client, the shell MUST forward the backend's headers except the hop-by-hop ones, `Set-Cookie` and every `Access-Control-*` field. Some local servers answer with `Access-Control-Allow-Origin: *`, which would undo the `Origin` rule.
+- A header is hop-by-hop when it is `Connection`, when `Connection` names it as a connection option, or when it is one of `Proxy-Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`, `Transfer-Encoding` and `Upgrade` ([RFC 9110, Section 7.6.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.1) and the hop-by-hop list of [RFC 7230, Section 6.1](https://www.rfc-editor.org/rfc/rfc7230.html#section-6.1)).
 - A request with an `Origin` header MUST be rejected with `403` unless that origin is allowed. None is allowed by default. Otherwise any web page the user opens could start agents and tools through a loopback proxy that has no token.
 - A body in which a key that switchman reads appears twice MUST be rejected with `400`. Policy could otherwise judge one value while the backend uses the other.
 - Transports other than HTTP, such as MCP's stdio transport and WebSocket, are out of scope.
@@ -86,6 +94,21 @@ The shell MUST own HTTP once for all adapters: the listener, the bearer token, t
 - **WHEN** two requests share an HTTP/2 connection and the client resets the first
 - **THEN** the upstream request of the first is cancelled and the second keeps streaming
 
+#### Scenario: Client's credentials stay with switchman
+
+- **WHEN** a client sends `Authorization`, `Cookie`, `x-session-id` and `accept` with a chat request
+- **THEN** the backend receives `x-session-id` and `accept`, and neither `Authorization` nor `Cookie`
+
+#### Scenario: Backend's CORS answer is dropped
+
+- **WHEN** a backend answers with `Access-Control-Allow-Origin: *` and `Set-Cookie`
+- **THEN** the client receives neither field
+
+#### Scenario: Connection fields are not forwarded
+
+- **WHEN** a client sends `Connection: keep-alive` and `Keep-Alive: timeout=5`
+- **THEN** the backend receives neither field
+
 ### Requirement: Response Effects
 
 An adapter MUST return exactly one effect for each frame of a streamed response, and one for the body of an error response that is not streamed. With it come the token usage and the task and context IDs, if there are any:
@@ -104,6 +127,30 @@ Reading a frame or a body MUST be a pure function of the bytes and the HTTP stat
 
 - **WHEN** an adapter returns neutral, neutral and then commit
 - **THEN** the attempt commits on the third frame and the first two are forwarded before it
+
+### Requirement: Chat Error Statuses
+
+The chat adapter MUST read the non-`2xx` status of a backend's answer before commit by this table. An answer commits the attempt and reaches the client unchanged ([SPEC-0001](../request-routing/spec.md)). A fail is an attempt failure, and the machine fails over.
+
+| Backend status | Effect | Why |
+|---|---|---|
+| `400`, `413`, `422` | answer | The request is wrong everywhere. Failing over would open the breaker of every backend |
+| Any other non-`2xx`, including `3xx`, `401`, `404`, `429` and `5xx` | fail | Another backend may work |
+
+#### Scenario: Request the backend refuses
+
+- **WHEN** `a` answers a chat request with status `400`, `413` or `422`, and `b` is the next candidate
+- **THEN** the adapter returns answer, the client receives that response unchanged and `b` is not contacted
+
+#### Scenario: Status that belongs to the backend
+
+- **WHEN** `a` answers a chat request with status `401`, `404`, `429` or `5xx`
+- **THEN** the adapter returns fail, and the request goes to the next candidate
+
+#### Scenario: Redirect
+
+- **WHEN** `a` answers a chat request with status `302`
+- **THEN** the adapter returns fail, the redirect is not followed, and the request goes to the next candidate
 
 ### Requirement: State Machine Events
 
@@ -139,7 +186,7 @@ One set of tests MUST run against every registered adapter. It MUST check that t
 
 ### Requirement: Chat Completions Request Parsing
 
-The `/v1/chat/completions` adapter MUST parse the request body into a request view containing: the `model` field, the `stream` flag, the message roles and message count, the tool definitions, and an estimated prompt token count. The estimate MUST be computed in the shell before routing; the exact token counts, when a backend reports them, are recorded on the attempt span per [SPEC-0004](../decision-tracing/spec.md).
+The `/v1/chat/completions` adapter MUST parse the request body into a request view containing: the `model` field, the `stream` flag, the message roles and message count, the tool definitions, and an estimated prompt token count. The estimate MUST be computed in the shell before routing; the exact token counts, when a backend reports them, are recorded on the attempt span per [SPEC-0004](../decision-tracing/spec.md). A body without a `model` field MUST be rejected with `400` before policy runs, in OpenAI's error form as [SPEC-0001](../request-routing/spec.md) requires of chat errors. No backend is contacted.
 
 #### Scenario: Full parse
 
@@ -150,6 +197,11 @@ The `/v1/chat/completions` adapter MUST parse the request body into a request vi
 
 - **WHEN** a request body omits the `stream` field
 - **THEN** the request view records `stream` as false
+
+#### Scenario: Request without a model
+
+- **WHEN** a request body has messages but no `model` field
+- **THEN** the client receives `400` in OpenAI's error form before policy runs, and no backend is contacted
 
 ### Requirement: SSE Response Parsing
 
@@ -376,6 +428,7 @@ switchman is a loopback-or-LAN homelab proxy: it listens on `127.0.0.1:8080` by 
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
 | POST | /v1/chat/completions | Required | Chat completions proxy. Auth is required whenever a token is configured; without a token the proxy only starts on a loopback address, where the endpoint is open |
+| GET | /v1/models | Required | The models the configuration serves. Answered from configuration, so no backend is contacted; same rule for the token |
 | POST | /a2a/{agent} | Required | A2A messages and task requests, same rule for the token |
 | GET | /a2a/{agent}/.well-known/agent-card.json | Required | The agent's card, same rule for the token |
 | POST | /mcp/{server} | Required | MCP requests, same rule for the token |
@@ -387,7 +440,7 @@ The token is the `auth.token` setting of [SPEC-0006](../configuration/spec.md). 
 
 ### Rate Limiting
 
-No per-client rate limiting in this capability. Justification: a homelab proxy serves a known small set of clients on a trusted LAN. The global cap on in-flight requests (`503` when exceeded) and the attempt timeout from SPEC-0001 bound the load, with the body size limit below. Operators who need per-client limits should put the router behind their existing edge proxy.
+No per-client rate limiting in this capability. Justification: a homelab proxy serves a known small set of clients on a trusted LAN. The global cap on in-flight requests (`limits.in_flight`, `503` when exceeded) and the attempt timeout from SPEC-0001 bound the load, with the body size limit below. Operators who need per-client limits should put the router behind their existing edge proxy.
 
 ### Security Headers
 
