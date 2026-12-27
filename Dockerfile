@@ -24,6 +24,7 @@ FROM scratch
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /src/target/*/release/switchman /usr/local/bin/switchman
 USER 65532:65532
-ENV SWITCHMAN_LISTEN=0.0.0.0:8080 RUST_LOG=info
+# No RUST_LOG here: it overrides log.level, which would then do nothing.
+ENV SWITCHMAN_LISTEN=0.0.0.0:8080
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/switchman"]
