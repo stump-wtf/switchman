@@ -1400,7 +1400,6 @@ dependencies = [
  "axum",
  "clap",
  "figment",
- "http-body-util",
  "libc",
  "metrics",
  "metrics-exporter-prometheus",

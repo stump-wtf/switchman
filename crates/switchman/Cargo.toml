@@ -13,7 +13,6 @@ workspace = true
 axum.workspace = true
 clap.workspace = true
 figment.workspace = true
-http-body-util = "0.1"
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
 metrics-process.workspace = true
@@ -26,5 +25,3 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 libc.workspace = true
 tower.workspace = true
-tracing.workspace = true
-tracing-subscriber.workspace = true
