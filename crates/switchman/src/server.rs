@@ -3,13 +3,16 @@ use std::time::Instant;
 use axum::{
     Router,
     extract::{MatchedPath, Request, State},
-    http::StatusCode,
+    http::{Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
 };
 use metrics::{counter, histogram};
 use metrics_exporter_prometheus::PrometheusHandle;
+
+/// Liveness and readiness. `config` keeps `metrics.path` off them.
+pub const HEALTH_PATHS: [&str; 2] = ["/healthz", "/readyz"];
 
 /// What the handlers need. `metrics` is `None` when the endpoint is off.
 #[derive(Clone)]
@@ -22,8 +25,8 @@ pub struct AppState {
 pub fn router(metrics_path: &str, metrics: Option<PrometheusHandle>) -> Router {
     let state = AppState { metrics };
     let router = Router::new()
-        .route("/healthz", get(|| async { "ok\n" }))
-        .route("/readyz", get(|| async { "ready\n" }))
+        .route(HEALTH_PATHS[0], get(|| async { "ok\n" }))
+        .route(HEALTH_PATHS[1], get(|| async { "ready\n" }))
         .fallback(|| async { (StatusCode::NOT_FOUND, "not found\n") });
     let router = match &state.metrics {
         Some(_) => router.route(metrics_path, get(render_metrics)),
@@ -49,10 +52,10 @@ async fn render_metrics(State(state): State<AppState>) -> Response {
 }
 
 /// Logs every request as one JSON line and counts it, labelled by the route
-/// pattern rather than the path, so an unmatched path cannot create a new
-/// series per request.
+/// pattern rather than the path and by a known method, so a caller cannot
+/// create a new series per request.
 async fn record(request: Request, next: Next) -> Response {
-    let method = request.method().to_string();
+    let method = method_label(request.method());
     let path = request
         .extensions()
         .get::<MatchedPath>()
@@ -71,18 +74,35 @@ async fn record(request: Request, next: Next) -> Response {
     );
     counter!(
         "switchman.http_requests_total",
-        "method" => method.clone(),
+        "method" => method,
         "path" => path.clone(),
         "status" => status
     )
     .increment(1);
     histogram!(
         "switchman.http_request_duration_seconds",
-        "method" => method.clone(),
-        "path" => path.clone()
+        "method" => method,
+        "path" => path
     )
     .record(elapsed.as_secs_f64());
     response
+}
+
+/// The method, or `other` for one HTTP does not define: any token is a valid
+/// method on the wire, so the raw one is as unbounded as a URL.
+fn method_label(method: &Method) -> &'static str {
+    match *method {
+        Method::GET => "GET",
+        Method::HEAD => "HEAD",
+        Method::POST => "POST",
+        Method::PUT => "PUT",
+        Method::PATCH => "PATCH",
+        Method::DELETE => "DELETE",
+        Method::OPTIONS => "OPTIONS",
+        Method::CONNECT => "CONNECT",
+        Method::TRACE => "TRACE",
+        _ => "other",
+    }
 }
 
 #[cfg(test)]
@@ -169,6 +189,31 @@ mod tests {
             ),
             "{body}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_invented_method_gets_no_series_of_its_own() {
+        let router = router("/metrics", Some(handle()));
+        let invented = Request::builder()
+            .method("BREW")
+            .uri("/healthz")
+            .body(Body::empty())
+            .unwrap();
+        router.clone().oneshot(invented).await.unwrap();
+        let (_, body) = text(
+            router
+                .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            body.contains(
+                r#"switchman_http_requests_total{method="other",path="/healthz",status="405"} "#
+            ),
+            "{body}"
+        );
+        assert!(!body.contains("BREW"), "{body}");
     }
 
     #[tokio::test]

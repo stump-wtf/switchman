@@ -16,8 +16,7 @@ const LATENCY_BUCKETS: &[f64] = &[
 /// Installs JSON logging on stdout. One object per line, with the event
 /// fields flattened into it so `jq` reaches them directly. `RUST_LOG`
 /// overrides the configured level, which is handy in a container where the
-/// config file is fixed. `info!` goes to stdout and `error!` to stderr, both
-/// as JSON.
+/// config file is fixed. Every level goes to stdout.
 pub fn init_logging(configured_level: &str) -> Result<(), tracing_subscriber::util::TryInitError> {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::try_new(configured_level).expect("validated at load"));
@@ -33,7 +32,9 @@ pub fn init_logging(configured_level: &str) -> Result<(), tracing_subscriber::ut
 }
 
 /// Installs the global metrics recorder and returns the handle that renders
-/// a scrape. Call it once, before anything uses the `metrics` macros.
+/// a scrape. Call it once, before anything uses the `metrics` macros, and only
+/// when metrics are on: the recorder keeps every histogram sample until
+/// `spawn_upkeep` or a scrape drains it. Without it the macros do nothing.
 pub fn init_metrics() -> Result<PrometheusHandle, BuildError> {
     let handle = builder().install_recorder()?;
     gauge!("switchman.build_info", "version" => env!("CARGO_PKG_VERSION")).set(1.0);
@@ -49,8 +50,8 @@ pub fn builder() -> PrometheusBuilder {
 }
 
 /// Refreshes the exporter and the process gauges until the runtime shuts
-/// down. The exporter drops series that have been idle for ten minutes, so
-/// its upkeep has to run or they never expire.
+/// down. Upkeep folds recorded samples into their histograms; without it they
+/// pile up in memory between scrapes.
 pub fn spawn_upkeep(handle: PrometheusHandle) {
     let started = Instant::now();
     let process = metrics_process::Collector::default();

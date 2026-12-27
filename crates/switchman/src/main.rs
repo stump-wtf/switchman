@@ -47,13 +47,16 @@ fn main() -> ExitCode {
         eprintln!("switchman: could not start logging: {err}");
         return ExitCode::FAILURE;
     }
-    let metrics = match observability::init_metrics() {
-        Ok(metrics) if config.metrics.enabled => Some(metrics),
-        Ok(_) => None,
-        Err(err) => {
-            tracing::error!(error = %err, "could not install the metrics recorder");
-            return ExitCode::FAILURE;
+    let metrics = if config.metrics.enabled {
+        match observability::init_metrics() {
+            Ok(metrics) => Some(metrics),
+            Err(err) => {
+                tracing::error!(error = %err, "could not install the metrics recorder");
+                return ExitCode::FAILURE;
+            }
         }
+    } else {
+        None
     };
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()

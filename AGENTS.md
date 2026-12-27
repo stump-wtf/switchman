@@ -142,10 +142,11 @@ the config path.
   `switchman.*` (dots become underscores on scrape). Record with the macros
   from the `metrics` crate.
 - Request metrics and logs live in one axum middleware (`server::record`),
-  labelled by `MatchedPath`, falling back to the literal `unmatched`. Never
-  label by the raw URL.
+  labelled by `MatchedPath`, falling back to the literal `unmatched`, and by
+  `method_label`, falling back to `other`. Never label by the raw URL or method.
 - The exporter's upkeep task (`observability::spawn_upkeep`) also refreshes
-  `process_*` gauges; it runs only when metrics are enabled.
+  `process_*` gauges. Both it and the recorder exist only when metrics are
+  enabled: a recorder nobody drains keeps every histogram sample.
 - The runtime is built by hand in `main` (`tokio::runtime::Builder`), not
   `#[tokio::main]`, so `--check-config` can return before any async setup.
 - Signal handling is Unix-only (`tokio::signal::unix`): `shutdown` in `main.rs`

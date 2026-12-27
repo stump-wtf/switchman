@@ -136,10 +136,32 @@ fn validate(config: Config) -> Result<Config, Box<figment::Error>> {
         ))
         .into());
     }
-    if !config.metrics.path.starts_with('/') {
-        return Err(figment::Error::from("metrics.path: must start with '/'").into());
+    if let Err(reason) = usable_metrics_path(&config.metrics.path) {
+        return Err(figment::Error::from(format!(
+            "metrics.path: {reason}: {}",
+            config.metrics.path
+        ))
+        .into());
     }
     Ok(config)
+}
+
+/// The router panics on a route it already has and on pattern syntax it cannot
+/// parse, so only a plain path that is still free gets through.
+fn usable_metrics_path(path: &str) -> Result<(), &'static str> {
+    if !path.starts_with('/') {
+        return Err("must start with '/'");
+    }
+    if !path
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/-_.".contains(c))
+    {
+        return Err("only letters, digits, '/', '-', '_' and '.' are allowed");
+    }
+    if crate::server::HEALTH_PATHS.contains(&path) {
+        return Err("already serves a health endpoint");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -275,6 +297,11 @@ mod tests {
         for (key, value, expected) in [
             ("SWITCHMAN_LOG__LEVEL", "not-a-level", "log.level"),
             ("SWITCHMAN_METRICS__PATH", "metrics", "metrics.path"),
+            ("SWITCHMAN_METRICS__PATH", "/healthz", "metrics.path"),
+            ("SWITCHMAN_METRICS__PATH", "/readyz", "metrics.path"),
+            ("SWITCHMAN_METRICS__PATH", "/{x", "metrics.path"),
+            ("SWITCHMAN_METRICS__PATH", "/*all", "metrics.path"),
+            ("SWITCHMAN_METRICS__PATH", "/:id", "metrics.path"),
         ] {
             let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: no other test touches the environment while the lock is held.
