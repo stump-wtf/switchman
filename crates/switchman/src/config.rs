@@ -1,50 +1,297 @@
+use std::fmt;
 use std::path::Path;
 
 use figment::{
     Figment,
     providers::{Env, Format, Serialized, Toml},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
-/// Where the router listens.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+// Configuration
+//
+// Resolves the settings switchman runs on, in layers of increasing
+// precedence: built-in defaults, an optional TOML file, then environment
+// variables. Every struct refuses unknown fields and `validate` refuses a
+// value that parses but cannot be used, so a typo fails at startup or under
+// `--check-config` instead of at the first request.
+//
+// @joestump-agent 12/25/2026 - Added with the scaffold.
+// @joestump 12/28/2026 - Added the keys the proxy needs: auth, limits,
+//   routing, breaker, session, backends, otel.enabled, and the Secret type.
+// @review-agent 12/28/2026 - Secret now reads a float too, because figment
+//   hands an environment value with a decimal point to the deserializer as
+//   an f64.
+
+/// Where the router listens, and everything it routes with.
+// Governing: ADR-0003, SPEC-0006 REQ "File Format and Initial Keys"
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Socket address to listen on.
     pub listen: String,
+    /// Who may call switchman.
+    pub auth: Auth,
+    /// Bounds on one request and on the proxy as a whole.
+    pub limits: Limits,
+    /// Which router orders the backends, and the time bounds of an attempt.
+    pub routing: Routing,
+    /// When a backend's circuit breaker opens, and for how long.
+    pub breaker: Breaker,
+    /// Keeping a session on its backend.
+    pub session: Session,
     /// Trace export.
     pub otel: Otel,
     /// Log output.
     pub log: Log,
     /// Prometheus metrics.
     pub metrics: Metrics,
+    /// The backends, in static priority order.
+    pub backends: Vec<Backend>,
 }
 
 impl Config {
     fn with_defaults() -> Self {
         Self {
             listen: "127.0.0.1:8080".to_string(),
-            otel: Otel {
-                endpoint: "http://127.0.0.1:4317".to_string(),
-            },
-            log: Log {
-                level: "info".to_string(),
-            },
-            metrics: Metrics {
-                enabled: true,
-                path: "/metrics".to_string(),
-            },
+            auth: Auth::default(),
+            limits: Limits::default(),
+            routing: Routing::default(),
+            breaker: Breaker::default(),
+            session: Session::default(),
+            otel: Otel::default(),
+            log: Log::default(),
+            metrics: Metrics::default(),
+            backends: Vec::new(),
         }
     }
 }
 
-/// OpenTelemetry export settings. `SWITCHMAN_OTEL__ENDPOINT` sets the
-/// endpoint.
+impl Default for Config {
+    fn default() -> Self {
+        Self::with_defaults()
+    }
+}
+
+/// A value that must never be printed: the proxy's token and a backend's
+/// key. `Debug` and `Serialize` show a placeholder, so no log line, error or
+/// `--check-config` run can carry the value. It is read from any layer and
+/// kept as a string, because figment parses an environment value of digits as
+/// a number, and a value with a decimal point as a float.
+// Governing: SPEC-0006 REQ "Keys for the HTTP Server"
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(<set>)")
+    }
+}
+
+impl Serialize for Secret {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(SECRET_PLACEHOLDER)
+    }
+}
+
+impl<'de> Deserialize<'de> for Secret {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl de::Visitor<'_> for Visitor {
+            type Value = Secret;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a string, a number or a boolean")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Secret, E> {
+                Ok(Secret(value.to_string()))
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Secret, E> {
+                Ok(Secret(value.to_string()))
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Secret, E> {
+                Ok(Secret(value.to_string()))
+            }
+
+            /// A TOML file carries a float without quotes, and figment reads
+            /// an environment value with a decimal point as one. Its shortest
+            /// round-tripping form is what the proxy sends.
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Secret, E> {
+                Ok(Secret(value.to_string()))
+            }
+
+            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Secret, E> {
+                Ok(Secret(value.to_string()))
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// What a secret prints as, wherever it is rendered.
+pub const SECRET_PLACEHOLDER: &str = "<set>";
+
+/// The token clients present. `SWITCHMAN_AUTH__TOKEN` sets it.
+// Governing: SPEC-0006 REQ "Keys for the HTTP Server"
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct Auth {
+    /// Static bearer token. Unset, the proxy serves loopback only.
+    pub token: Option<Secret>,
+}
+
+/// Request and concurrency bounds.
+// Governing: SPEC-0006 REQ "Keys for the HTTP Server"
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    /// Largest accepted request body, in bytes.
+    pub request_body_bytes: u64,
+    /// Most proxied requests in flight at once.
+    pub in_flight: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            request_body_bytes: 8 * 1024 * 1024,
+            in_flight: 256,
+        }
+    }
+}
+
+/// Routers SPEC-0001 names that are not built yet.
+const UNBUILT_ROUTERS: [&str; 3] = ["least-latency", "capability-match", "cost-aware"];
+
+/// Which router orders the backends, and the bounds of an attempt.
+// Governing: SPEC-0006 REQ "Keys for Routing"
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Routing {
+    /// A built-in router: `static-priority` or `least-in-flight`.
+    pub router: String,
+    /// Retries of one candidate before the next.
+    pub retries_per_candidate: u32,
+    /// Seconds allowed to connect to a backend.
+    pub connect_timeout_seconds: u64,
+    /// Seconds allowed for an attempt before it commits.
+    pub attempt_timeout_seconds: u64,
+}
+
+impl Default for Routing {
+    fn default() -> Self {
+        Self {
+            router: "static-priority".to_string(),
+            retries_per_candidate: 0,
+            connect_timeout_seconds: 5,
+            attempt_timeout_seconds: 600,
+        }
+    }
+}
+
+/// The circuit breaker every backend shares.
+// Governing: SPEC-0006 REQ "Keys for the Circuit Breaker"
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Breaker {
+    /// Failed attempts in a row that open a backend's breaker.
+    pub failures: u32,
+    /// Seconds a breaker stays open before one trial attempt.
+    pub open_seconds: u64,
+}
+
+impl Default for Breaker {
+    fn default() -> Self {
+        Self {
+            failures: 3,
+            open_seconds: 30,
+        }
+    }
+}
+
+/// The soft pin that keeps a session on its backend (ADR-0009).
+// Governing: SPEC-0006 REQ "Keys for Session Pinning"
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Session {
+    /// Request headers that can name a session, tried in order.
+    pub headers: Vec<String>,
+    /// Seconds after its last use at which a pin expires.
+    pub ttl_seconds: u64,
+    /// Most pins the table holds.
+    pub max_entries: usize,
+    /// Difference in requests in flight at which a pinned backend spills.
+    pub spill_in_flight: u32,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            headers: vec!["x-session-id".to_string()],
+            ttl_seconds: 3600,
+            max_entries: 10_000,
+            spill_in_flight: 4,
+        }
+    }
+}
+
+/// One model a backend serves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Model {
+    /// The model as clients name it.
+    pub name: String,
+    /// The name the backend knows it by. Defaults to `name`.
+    pub upstream: Option<String>,
+    /// The model's context window, in tokens, when known.
+    pub context_length: Option<u64>,
+}
+
+/// One upstream: a model server, or an A2A agent through a gateway.
+// Governing: SPEC-0006 REQ "Backends"; ADR-0010
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Backend {
+    /// Unique among the backends. The order of the tables is the static
+    /// priority order.
+    pub name: String,
+    /// Base URL of the backend.
+    pub url: String,
+    /// The backend's own key, sent in place of the client's token.
+    pub api_key: Option<Secret>,
+    /// The models the backend serves.
+    #[serde(default)]
+    pub models: Vec<Model>,
+    /// The A2A agent this backend serves. Unset means a chat backend.
+    pub agent: Option<String>,
+    /// Forward the client's `Authorization` header instead of an `api_key`.
+    #[serde(default)]
+    pub forward_authorization: bool,
+}
+
+/// OpenTelemetry export. `SWITCHMAN_OTEL__ENABLED` and
+/// `SWITCHMAN_OTEL__ENDPOINT` set it.
+// Governing: SPEC-0006 REQ "Keys for Tracing"
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Otel {
-    /// OTLP endpoint for traces.
+    /// Whether spans are created and exported.
+    pub enabled: bool,
+    /// OTLP/JSON collector. Spans go to `{endpoint}/v1/traces`.
     pub endpoint: String,
+}
+
+impl Default for Otel {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            endpoint: "http://127.0.0.1:4318".to_string(),
+        }
+    }
 }
 
 /// Log output. JSON on stdout at `SWITCHMAN_LOG__LEVEL`.
@@ -58,12 +305,6 @@ pub struct Log {
 
 impl Default for Log {
     fn default() -> Self {
-        Self::with_defaults()
-    }
-}
-
-impl Log {
-    fn with_defaults() -> Self {
         Self {
             level: "info".to_string(),
         }
@@ -83,12 +324,6 @@ pub struct Metrics {
 
 impl Default for Metrics {
     fn default() -> Self {
-        Self::with_defaults()
-    }
-}
-
-impl Metrics {
-    fn with_defaults() -> Self {
         Self {
             enabled: true,
             path: "/metrics".to_string(),
@@ -127,23 +362,139 @@ pub fn load(config_path: Option<&Path>) -> Result<Config, Box<figment::Error>> {
 }
 
 /// Rejects settings that parse but cannot be used, so they fail at startup
-/// rather than at the first request.
+/// rather than at the first request. Every message names its key or backend.
 fn validate(config: Config) -> Result<Config, Box<figment::Error>> {
+    let at = |key: &str, reason: String| Box::new(figment::Error::from(format!("{key}: {reason}")));
     if config.log.level.parse::<tracing::Level>().is_err() {
-        return Err(figment::Error::from(format!(
-            "log.level: not error, warn, info, debug or trace: {}",
-            config.log.level
-        ))
-        .into());
+        return Err(at(
+            "log.level",
+            format!(
+                "not error, warn, info, debug or trace: {}",
+                config.log.level
+            ),
+        ));
     }
     if let Err(reason) = usable_metrics_path(&config.metrics.path) {
-        return Err(figment::Error::from(format!(
-            "metrics.path: {reason}: {}",
-            config.metrics.path
-        ))
-        .into());
+        return Err(at(
+            "metrics.path",
+            format!("{reason}: {}", config.metrics.path),
+        ));
     }
+    for (key, value) in [
+        (
+            "limits.request_body_bytes",
+            config.limits.request_body_bytes,
+        ),
+        ("limits.in_flight", u64::from(config.limits.in_flight)),
+        (
+            "routing.connect_timeout_seconds",
+            config.routing.connect_timeout_seconds,
+        ),
+        (
+            "routing.attempt_timeout_seconds",
+            config.routing.attempt_timeout_seconds,
+        ),
+        ("breaker.failures", u64::from(config.breaker.failures)),
+        ("breaker.open_seconds", config.breaker.open_seconds),
+        ("session.ttl_seconds", config.session.ttl_seconds),
+        ("session.max_entries", config.session.max_entries as u64),
+    ] {
+        if value == 0 {
+            return Err(at(key, "must be at least 1".to_string()));
+        }
+    }
+    let router = config.routing.router.as_str();
+    if UNBUILT_ROUTERS.contains(&router) {
+        return Err(at(
+            "routing.router",
+            format!("`{router}` is not implemented"),
+        ));
+    }
+    if !matches!(router, "static-priority" | "least-in-flight") {
+        return Err(at(
+            "routing.router",
+            format!("unknown value `{router}`; expected `static-priority` or `least-in-flight`"),
+        ));
+    }
+    if config.session.headers.is_empty() {
+        return Err(at(
+            "session.headers",
+            "must name at least one header".to_string(),
+        ));
+    }
+    validate_backends(&config.backends)?;
     Ok(config)
+}
+
+/// Names each backend in its error, as `backends[<name>]`.
+fn validate_backends(backends: &[Backend]) -> Result<(), Box<figment::Error>> {
+    let mut seen: Vec<&str> = Vec::with_capacity(backends.len());
+    for backend in backends {
+        if backend.name.is_empty() {
+            return Err(figment::Error::from("backends: name is required").into());
+        }
+        let fault = |reason: String| {
+            Box::new(figment::Error::from(format!(
+                "backends[{}]: {reason}",
+                backend.name
+            )))
+        };
+        if seen.contains(&backend.name.as_str()) {
+            return Err(fault("the name is duplicated".to_string()));
+        }
+        seen.push(&backend.name);
+        if !is_http_url(&backend.url) {
+            return Err(fault(format!(
+                "url is not a valid http or https URL: {}",
+                backend.url
+            )));
+        }
+        if backend.agent.is_none() && backend.models.is_empty() {
+            return Err(fault("a chat backend needs at least one model".to_string()));
+        }
+        if backend.forward_authorization && backend.agent.is_none() {
+            return Err(fault(
+                "forward_authorization needs agent: only an A2A backend may receive the client's token"
+                    .to_string(),
+            ));
+        }
+        if backend.forward_authorization && backend.api_key.is_some() {
+            return Err(fault(
+                "api_key and forward_authorization are both set; choose one credential".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// True for `http://host` or `https://host`, with any port and path. A URL
+/// with another scheme, no host or whitespace is refused.
+fn is_http_url(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with('/') || rest.starts_with(['?', '#']) {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains(char::is_whitespace) || authority.contains('@') {
+        return false;
+    }
+    let digits = |port: &str| !port.is_empty() && port.chars().all(|c| c.is_ascii_digit());
+    match authority.strip_prefix('[') {
+        Some(inner) => match inner.split_once(']') {
+            Some((host, "")) => !host.is_empty() && host.contains(':'),
+            Some((host, tail)) => !host.is_empty() && digits(tail.strip_prefix(':').unwrap_or("")),
+            None => false,
+        },
+        None => match authority.rsplit_once(':') {
+            Some((host, port)) => !host.is_empty() && digits(port),
+            None => !authority.is_empty(),
+        },
+    }
 }
 
 /// The router panics on a route it already has and on pattern syntax it cannot
@@ -175,6 +526,18 @@ mod tests {
     /// environment is global to the test binary.
     static ENV: Mutex<()> = Mutex::new(());
 
+    /// Loads with no file while an environment variable is set, and removes
+    /// the variable again however the load goes.
+    fn load_with_env(key: &str, value: &str) -> Result<Config, Box<figment::Error>> {
+        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: no other test touches the environment while the lock is held.
+        unsafe { std::env::set_var(key, value) };
+        let result = load(None);
+        // SAFETY: same lock, same guarantee.
+        unsafe { std::env::remove_var(key) };
+        result
+    }
+
     #[test]
     fn defaults_apply_with_no_file_and_no_env() {
         let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
@@ -186,36 +549,22 @@ mod tests {
 
     #[test]
     fn environment_overrides_defaults() {
-        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: no other test touches the environment while the lock is held.
-        unsafe { std::env::set_var("SWITCHMAN_LISTEN", "0.0.0.0:9000") };
-        let config = load(None).expect("env resolves");
-        // SAFETY: same lock, same guarantee.
-        unsafe { std::env::remove_var("SWITCHMAN_LISTEN") };
+        let config = load_with_env("SWITCHMAN_LISTEN", "0.0.0.0:9000").expect("env resolves");
         assert_eq!(config.listen, "0.0.0.0:9000");
         assert_eq!(config.otel, Config::with_defaults().otel);
     }
 
     #[test]
     fn nested_variable_sets_a_section() {
-        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: no other test touches the environment while the lock is held.
-        unsafe { std::env::set_var("SWITCHMAN_OTEL__ENDPOINT", "http://otel:4317") };
-        let config = load(None).expect("nested env resolves");
-        // SAFETY: same lock, same guarantee.
-        unsafe { std::env::remove_var("SWITCHMAN_OTEL__ENDPOINT") };
+        let config = load_with_env("SWITCHMAN_OTEL__ENDPOINT", "http://otel:4317")
+            .expect("nested env resolves");
         assert_eq!(config.otel.endpoint, "http://otel:4317");
         assert_eq!(config.listen, Config::with_defaults().listen);
     }
 
     #[test]
     fn config_path_variable_is_not_a_setting() {
-        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: no other test touches the environment while the lock is held.
-        unsafe { std::env::set_var("SWITCHMAN_CONFIG", "/nonexistent/switchman.toml") };
-        let config = load(None);
-        // SAFETY: same lock, same guarantee.
-        unsafe { std::env::remove_var("SWITCHMAN_CONFIG") };
+        let config = load_with_env("SWITCHMAN_CONFIG", "/nonexistent/switchman.toml");
         assert_eq!(
             config.expect("path variable is not a setting"),
             Config::with_defaults()
@@ -234,13 +583,19 @@ mod tests {
         path
     }
 
+    /// Loads a config file by its text and removes it again.
+    fn load_text(name: &str, text: &str) -> Result<Config, Box<figment::Error>> {
+        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let path = config_file(name, text);
+        let result = load(Some(path.as_path()));
+        std::fs::remove_file(&path).ok();
+        result
+    }
+
     #[test]
     fn minimal_file_keeps_other_defaults() {
-        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
-        let path = config_file("minimal.toml", "listen = \"0.0.0.0:9000\"\n");
-        let config = load(Some(path.as_path()));
-        std::fs::remove_file(&path).ok();
-        let config = config.expect("file resolves");
+        let config =
+            load_text("minimal.toml", "listen = \"0.0.0.0:9000\"\n").expect("file resolves");
         assert_eq!(config.listen, "0.0.0.0:9000");
         assert_eq!(config.otel, Config::with_defaults().otel);
     }
@@ -265,23 +620,17 @@ mod tests {
 
     #[test]
     fn unknown_key_in_the_file_is_an_error() {
-        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
-        let path = config_file("typo.toml", "listn = \"0.0.0.0:9000\"\n");
-        let result = load(Some(path.as_path()));
-        std::fs::remove_file(&path).ok();
-        let err = result.unwrap_err().to_string();
+        let err = load_text("typo.toml", "listn = \"0.0.0.0:9000\"\n")
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("listn") && err.contains("typo.toml"), "{err}");
     }
 
     #[test]
     fn unknown_key_in_the_environment_is_an_error() {
-        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: no other test touches the environment while the lock is held.
-        unsafe { std::env::set_var("SWITCHMAN_LISTN", "0.0.0.0:9000") };
-        let result = load(None);
-        // SAFETY: same lock, same guarantee.
-        unsafe { std::env::remove_var("SWITCHMAN_LISTN") };
-        let err = result.unwrap_err().to_string();
+        let err = load_with_env("SWITCHMAN_LISTN", "0.0.0.0:9000")
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("listn"), "{err}");
     }
 
@@ -302,16 +651,34 @@ mod tests {
             ("SWITCHMAN_METRICS__PATH", "/{x", "metrics.path"),
             ("SWITCHMAN_METRICS__PATH", "/*all", "metrics.path"),
             ("SWITCHMAN_METRICS__PATH", "/:id", "metrics.path"),
+            (
+                "SWITCHMAN_ROUTING__ROUTER",
+                "least-latency",
+                "least-latency",
+            ),
         ] {
-            let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: no other test touches the environment while the lock is held.
-            unsafe { std::env::set_var(key, value) };
-            let err = load(None).unwrap_err();
-            // SAFETY: same lock, same guarantee.
-            unsafe { std::env::remove_var(key) };
-            let err = err.to_string();
+            let err = load_with_env(key, value).unwrap_err().to_string();
             assert!(
                 err.contains(expected) && err.contains(value),
+                "{key}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_is_refused_where_only_a_positive_value_works() {
+        for (key, name) in [
+            ("SWITCHMAN_LIMITS__IN_FLIGHT", "limits.in_flight"),
+            (
+                "SWITCHMAN_ROUTING__ATTEMPT_TIMEOUT_SECONDS",
+                "routing.attempt_timeout_seconds",
+            ),
+            ("SWITCHMAN_BREAKER__FAILURES", "breaker.failures"),
+            ("SWITCHMAN_SESSION__TTL_SECONDS", "session.ttl_seconds"),
+        ] {
+            let err = load_with_env(key, "0").unwrap_err().to_string();
+            assert!(
+                err.contains(name) && err.contains("must be at least 1"),
                 "{key}: {err}"
             );
         }
@@ -323,5 +690,261 @@ mod tests {
         assert!(config.metrics.enabled);
         assert_eq!(config.metrics.path, "/metrics");
         assert_eq!(config.log.level, "info");
+    }
+
+    #[test]
+    fn proxy_defaults_match_the_specification() {
+        let config = Config::with_defaults();
+        assert_eq!(config.auth.token, None);
+        assert_eq!(config.limits.request_body_bytes, 8_388_608);
+        assert_eq!(config.limits.in_flight, 256);
+        assert_eq!(config.routing.retries_per_candidate, 0);
+        assert_eq!(config.routing.connect_timeout_seconds, 5);
+        assert_eq!(config.routing.attempt_timeout_seconds, 600);
+        assert_eq!(config.breaker.failures, 3);
+        assert_eq!(config.breaker.open_seconds, 30);
+        assert_eq!(config.session.headers, ["x-session-id"]);
+        assert_eq!(config.session.ttl_seconds, 3600);
+        assert_eq!(config.session.max_entries, 10_000);
+        assert_eq!(config.session.spill_in_flight, 4);
+        assert!(config.otel.enabled);
+        assert_eq!(config.otel.endpoint, "http://127.0.0.1:4318");
+        assert!(config.backends.is_empty());
+    }
+
+    #[test]
+    fn every_section_is_set_from_the_environment() {
+        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let vars = [
+            ("SWITCHMAN_AUTH__TOKEN", "abc123"),
+            ("SWITCHMAN_LIMITS__REQUEST_BODY_BYTES", "1024"),
+            ("SWITCHMAN_ROUTING__ROUTER", "least-in-flight"),
+            ("SWITCHMAN_ROUTING__RETRIES_PER_CANDIDATE", "2"),
+            ("SWITCHMAN_BREAKER__OPEN_SECONDS", "10"),
+            ("SWITCHMAN_SESSION__SPILL_IN_FLIGHT", "2"),
+            ("SWITCHMAN_SESSION__MAX_ENTRIES", "50"),
+            ("SWITCHMAN_OTEL__ENABLED", "false"),
+        ];
+        // SAFETY: no other test touches the environment while the lock is held.
+        unsafe {
+            vars.iter()
+                .for_each(|(key, value)| std::env::set_var(key, value))
+        };
+        let config = load(None);
+        // SAFETY: same lock, same guarantee.
+        unsafe { vars.iter().for_each(|(key, _)| std::env::remove_var(key)) };
+        let config = config.expect("every section resolves");
+        assert_eq!(config.auth.token, Some(Secret("abc123".to_string())));
+        assert_eq!(config.limits.request_body_bytes, 1024);
+        assert_eq!(config.routing.retries_per_candidate, 2);
+        assert_eq!(config.breaker.open_seconds, 10);
+        assert_eq!(config.session.spill_in_flight, 2);
+        assert_eq!(config.session.max_entries, 50);
+        assert!(!config.otel.enabled);
+    }
+
+    #[test]
+    fn a_token_of_digits_is_kept_as_the_string() {
+        let config = load_with_env("SWITCHMAN_AUTH__TOKEN", "123456789012345678901")
+            .expect("digits resolve");
+        assert_eq!(
+            config.auth.token,
+            Some(Secret("123456789012345678901".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_token_of_decimals_is_kept_as_the_string() {
+        // figment reads an environment value with a decimal point as a
+        // float, so the visitor needs visit_f64 as well.
+        let config = load_with_env("SWITCHMAN_AUTH__TOKEN", "1.50").expect("decimals resolve");
+        assert_eq!(config.auth.token, Some(Secret("1.5".to_string())));
+        let config = load_text(
+            "float-key.toml",
+            "[[backends]]\nname = \"gpu-0\"\nurl = \"http://127.0.0.1:8001/v1\"\n\
+             api_key = 2.25\nmodels = [{ name = \"qwen\" }]\n",
+        )
+        .expect("a float api_key resolves");
+        assert_eq!(config.backends[0].api_key, Some(Secret("2.25".to_string())));
+    }
+
+    #[test]
+    fn a_token_of_a_float_shape_is_kept_as_the_string() {
+        // figment reads an environment value with a decimal point as a float.
+        let config = load_with_env("SWITCHMAN_AUTH__TOKEN", "1234.5678").expect("float resolves");
+        assert_eq!(config.auth.token, Some(Secret("1234.5678".to_string())));
+        // A TOML file carries a float without quotes.
+        let config = load_text(
+            "float-token.toml",
+            "[[backends]]\nname = \"gpu-0\"\nurl = \"http://a/v1\"\n\
+             api_key = 1.5\nmodels = [{ name = \"m\" }]\n",
+        )
+        .expect("toml float resolves");
+        assert_eq!(config.backends[0].api_key, Some(Secret("1.5".to_string())));
+    }
+
+    #[test]
+    fn the_default_and_with_defaults_agree() {
+        assert_eq!(Config::default(), Config::with_defaults());
+    }
+
+    #[test]
+    fn secrets_never_render_their_value() {
+        let text = "[auth]\ntoken = \"s3cr3t-t0ken\"\n\
+                    [[backends]]\nname = \"gpu-0\"\nurl = \"http://127.0.0.1:8001/v1\"\n\
+                    api_key = \"backend-s3cret\"\nmodels = [{ name = \"qwen\" }]\n";
+        let config = load_text("secrets.toml", text).expect("secrets resolve");
+        let toml = toml::to_string_pretty(&config).expect("renders");
+        let debug = format!("{config:?}");
+        for (secret, rendered) in [
+            ("s3cr3t-t0ken", &toml),
+            ("backend-s3cret", &toml),
+            ("s3cr3t-t0ken", &debug),
+            ("backend-s3cret", &debug),
+        ] {
+            assert!(
+                !rendered.contains(secret),
+                "{secret} leaked into: {rendered}"
+            );
+        }
+        assert_eq!(toml.matches(SECRET_PLACEHOLDER).count(), 2, "{toml}");
+        assert_eq!(debug.matches("Secret(<set>)").count(), 2, "{debug}");
+    }
+
+    #[test]
+    fn secrets_survive_an_invalid_configuration_without_leaking() {
+        let text = "[[backends]]\nname = \"gpu-0\"\nurl = \"not a url\"\napi_key = \"backend-s3cret\"\n\
+                    models = [{ name = \"qwen\" }]\n";
+        let err = load_text("leak.toml", text).unwrap_err().to_string();
+        assert!(!err.contains("backend-s3cret"), "{err}");
+    }
+
+    #[test]
+    fn a_well_formed_backends_file_loads() {
+        let config = load_text(
+            "backends.toml",
+            include_str!("../../../docs/switchman.example.toml"),
+        )
+        .expect("example resolves");
+        let names: Vec<&str> = config.backends.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["gpu-0", "gpu-1", "research"]);
+        let gpu0 = &config.backends[0];
+        assert_eq!(gpu0.models[0].name, "qwen4-35b-a3b");
+        assert_eq!(gpu0.models[0].upstream.as_deref(), Some("qwen4-35b-a3b"));
+        assert_eq!(gpu0.models[0].context_length, Some(131_072));
+        assert!(gpu0.api_key.is_some() && !gpu0.forward_authorization);
+        let research = &config.backends[2];
+        assert_eq!(research.agent.as_deref(), Some("research"));
+        assert!(research.forward_authorization && research.api_key.is_none());
+        assert!(research.models.is_empty());
+    }
+
+    #[test]
+    fn backends_are_checked_and_the_error_names_the_backend() {
+        let backend = |name: &str, rest: &str| format!("[[backends]]\nname = \"{name}\"\n{rest}\n");
+        let cases = [
+            (
+                backend(
+                    "gpu-0",
+                    "url = \"http://a/v1\"\nmodels = [{ name = \"m\" }]",
+                ) + &backend(
+                    "gpu-0",
+                    "url = \"http://b/v1\"\nmodels = [{ name = \"m\" }]",
+                ),
+                "gpu-0",
+                "duplicated",
+            ),
+            (
+                backend("gpu-0", "url = \"not a url\"\nmodels = [{ name = \"m\" }]"),
+                "gpu-0",
+                "not a url",
+            ),
+            (
+                backend("gpu-0", "url = \"ftp://a/v1\"\nmodels = [{ name = \"m\" }]"),
+                "gpu-0",
+                "ftp://a/v1",
+            ),
+            (
+                backend(
+                    "gpu-0",
+                    "url = \"http://a:port/v1\"\nmodels = [{ name = \"m\" }]",
+                ),
+                "gpu-0",
+                "http://a:port/v1",
+            ),
+            (
+                backend("gpu-0", "url = \"http://127.0.0.1:8001/v1\""),
+                "gpu-0",
+                "needs at least one model",
+            ),
+            (
+                backend(
+                    "gpu-0",
+                    "url = \"http://127.0.0.1:8001/v1\"\nmodels = [{ name = \"m\" }]\nforward_authorization = true",
+                ),
+                "gpu-0",
+                "forward_authorization needs agent",
+            ),
+            (
+                backend(
+                    "research",
+                    "url = \"https://a2a.example/agents/x/research\"\nagent = \"research\"\napi_key = \"k\"\nforward_authorization = true",
+                ),
+                "research",
+                "choose one credential",
+            ),
+        ];
+        for (text, name, fault) in cases {
+            let err = load_text("bad-backend.toml", &text)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(name) && err.contains(fault), "{fault}: {err}");
+        }
+    }
+
+    #[test]
+    fn unknown_keys_inside_a_backend_and_a_model_are_errors() {
+        let text =
+            "[[backends]]\nname = \"gpu-0\"\nurl = \"http://a/v1\"\nmodles = [{ name = \"m\" }]\n";
+        let err = load_text("backend-typo.toml", text)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("modles"), "{err}");
+        let text = "[[backends]]\nname = \"gpu-0\"\nurl = \"http://a/v1\"\nmodels = [{ name = \"m\", context = 1 }]\n";
+        let err = load_text("model-typo.toml", text).unwrap_err().to_string();
+        assert!(
+            err.contains("unknown field") && err.contains("`context`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn empty_headers_are_refused() {
+        let err = load_text("headers.toml", "[session]\nheaders = []\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("session.headers"), "{err}");
+    }
+
+    #[test]
+    fn http_urls_are_recognised() {
+        for good in [
+            "http://127.0.0.1:8001/v1",
+            "https://a2a.stump.rocks/agents/kagent/research",
+            "http://llm",
+            "http://[::1]:8001",
+        ] {
+            assert!(is_http_url(good), "{good}");
+        }
+        for bad in [
+            "",
+            "a2a.stump.rocks",
+            "http://",
+            "http://host:abc/",
+            "http://u:p@h/",
+            "http://ho st/",
+        ] {
+            assert!(!is_http_url(bad), "{bad}");
+        }
     }
 }

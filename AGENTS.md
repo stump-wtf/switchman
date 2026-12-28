@@ -126,8 +126,19 @@ the config path.
 - Defaults live in `Config::with_defaults()`, not in `Default`. Keep that
   function and the doc comments accurate, since `--check-config` prints the
   result.
-- Settings that parse but cannot be used (for now `log.level`, `metrics.path`)
-  are rejected in `validate`, so `--check-config` catches them too.
+- Settings that parse but cannot be used are rejected in `validate`, so
+  `--check-config` catches them too: an unknown `log.level`, an unusable
+  `metrics.path`, a zero where only a positive value works, a router that is
+  not built, and a backend that is duplicated, has a bad URL, has no model,
+  or sets `forward_authorization` without `agent` or beside `api_key`. A
+  backend's error names it, as `backends[<name>]: ...`.
+- `Secret` wraps `auth.token` and a backend's `api_key`. Its `Debug` and
+  `Serialize` print `SECRET_PLACEHOLDER`, and its `Deserialize` takes a
+  string, a number or a boolean because figment reads an environment value of
+  digits as a number. Its field is private: add an accessor where the value is
+  first sent.
+- `docs/switchman.example.toml` is a complete configuration that a unit test
+  loads. Add a key there when you add one to the spec.
 - `load` returns `Box<figment::Error>` on purpose: `figment::Error` is large
   enough that clippy rejects it unboxed.
 - `--check-config` must print only TOML on stdout. Anything that logs starts
