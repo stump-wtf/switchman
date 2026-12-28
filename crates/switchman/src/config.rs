@@ -18,6 +18,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 // @joestump-agent 12/25/2026 - Added with the scaffold.
 // @joestump 12/28/2026 - Added the keys the proxy needs: auth, limits,
 //   routing, breaker, session, backends, otel.enabled, and the Secret type.
+// @review-agent 12/28/2026 - Secret now reads a float too, because figment
+//   hands an environment value with a decimal point to the deserializer as
+//   an f64.
 
 /// Where the router listens, and everything it routes with.
 // Governing: ADR-0003, SPEC-0006 REQ "File Format and Initial Keys"
@@ -104,6 +107,10 @@ impl<'de> Deserialize<'de> for Secret {
             }
 
             fn visit_i64<E: de::Error>(self, value: i64) -> Result<Secret, E> {
+                Ok(Secret(value.to_string()))
+            }
+
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Secret, E> {
                 Ok(Secret(value.to_string()))
             }
 
@@ -735,6 +742,21 @@ mod tests {
             config.auth.token,
             Some(Secret("123456789012345678901".to_string()))
         );
+    }
+
+    #[test]
+    fn a_token_of_decimals_is_kept_as_the_string() {
+        // figment reads an environment value with a decimal point as a
+        // float, so the visitor needs visit_f64 as well.
+        let config = load_with_env("SWITCHMAN_AUTH__TOKEN", "1.50").expect("decimals resolve");
+        assert_eq!(config.auth.token, Some(Secret("1.5".to_string())));
+        let config = load_text(
+            "float-key.toml",
+            "[[backends]]\nname = \"gpu-0\"\nurl = \"http://127.0.0.1:8001/v1\"\n\
+             api_key = 2.25\nmodels = [{ name = \"qwen\" }]\n",
+        )
+        .expect("a float api_key resolves");
+        assert_eq!(config.backends[0].api_key, Some(Secret("2.25".to_string())));
     }
 
     #[test]
