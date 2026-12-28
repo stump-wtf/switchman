@@ -99,7 +99,9 @@ pushes to `main` and on pull requests.
 - The checkout fetches anonymously, which works only while the repository is
   public.
 - The `verify` job is advisory: branch protection does not require it.
-- The Dockerfile is not built or pushed by CI; `make image` is local only.
+- The `image` job builds and scans the Dockerfile on every run and publishes
+  `latest` and `sha-<commit>` for `linux/amd64` and `linux/arm64` from `main`
+  only, with the organisation's `REGISTRY_TOKEN`; `make image` stays local.
 - If you change the `Makefile` targets, CI picks them up unchanged; there is
   no separate CI command list to keep in sync.
 
