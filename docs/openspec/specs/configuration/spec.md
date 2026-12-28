@@ -115,6 +115,9 @@ The config file format MUST be TOML. The schema MUST contain exactly the keys be
 | `session.spill_in_flight` | integer | `4` | Difference in requests in flight at which a pinned backend spills |
 | `otel.enabled` | boolean | `true` | Whether spans are created and exported; see [Keys for Tracing](#requirement-keys-for-tracing) |
 | `otel.endpoint` | string | `http://127.0.0.1:4318` | OTLP/JSON collector; spans go to `{otel.endpoint}/v1/traces` (see [SPEC-0004](../decision-tracing/spec.md)) |
+| `log.level` | string | `info` | Most detailed level logged: `error`, `warn`, `info`, `debug` or `trace`. `RUST_LOG` overrides it |
+| `metrics.enabled` | boolean | `true` | Whether metrics are recorded and served |
+| `metrics.path` | string | `/metrics` | Path of the Prometheus scrape: a plain path that no health endpoint uses |
 | `backends` | array of tables | empty | The backends; see [Backends](#requirement-backends) |
 
 Environment variables mirror the schema, with `__` for nesting: `SWITCHMAN_LISTEN` sets `listen`, `SWITCHMAN_OTEL__ENDPOINT` sets `otel.endpoint`, `SWITCHMAN_ROUTING__ROUTER` sets `routing.router`. How a `[[backends]]` entry is set from the environment is an open question in [design.md](design.md).
@@ -126,7 +129,7 @@ Environment variables mirror the schema, with `__` for nesting: `SWITCHMAN_LISTE
 
 ### Requirement: Keys for the HTTP Server
 
-[SPEC-0001](../request-routing/spec.md) and [SPEC-0005](../protocol-adapters/spec.md) need three more settings. **None is implemented**: there is no HTTP server yet, and today all three keys fail startup as unknown. The change that adds the server MUST add them under these names:
+[SPEC-0001](../request-routing/spec.md) and [SPEC-0005](../protocol-adapters/spec.md) need three more settings. **None is implemented**: the server answers only health and metrics requests, and today all three keys fail startup as unknown. They MUST be added under these names:
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
@@ -287,15 +290,15 @@ This is what the code on `main` does. Anything else in this specification is a r
 
 **Implemented**
 
-- `crates/switchman/src/config.rs` defines `Config { listen, otel }` and `Otel { endpoint }`, both `#[serde(default, deny_unknown_fields)]`. `with_defaults()` supplies `127.0.0.1:8080` and an `otel.endpoint` on the OTLP/gRPC port rather than the OTLP/HTTP port this specification requires; a unit test asserts that old value. The change that implements this specification moves both.
+- `crates/switchman/src/config.rs` defines `Config { listen, otel, log, metrics }`, `Otel { endpoint }`, `Log { level }` and `Metrics { enabled, path }`, all `#[serde(default, deny_unknown_fields)]`. `validate` rejects an unknown `log.level` and an unusable `metrics.path`. `with_defaults()` supplies `127.0.0.1:8080` and an `otel.endpoint` on the OTLP/gRPC port rather than the OTLP/HTTP port this specification requires; a unit test asserts that old value. The change that implements this specification moves both.
 - `load()` builds the figment chain for the first three layers: defaults, optional `Toml::file_exact`, `Env::prefixed("SWITCHMAN_").split("__")` with the `CONFIG` key filtered out.
 - `crates/switchman/src/main.rs` defines the clap `Cli`: `--config`/`-c` with `env = "SWITCHMAN_CONFIG"`, and `--check-config`, which prints the resolved config as pretty TOML. The exit code is `ExitCode::SUCCESS` or `ExitCode::FAILURE`.
 
 **Not implemented**
 
 - The flag layer. There are no flags for single settings, so nothing overrides the environment.
-- Serving. Without `--check-config` the binary resolves the configuration and exits `0`; it does not open `listen` or export to `otel.endpoint`. Holding the configuration for the process lifetime, and applying changes on restart, describe the future server.
-- Every key except `listen` and `otel.endpoint`: `auth.token`, `limits.request_body_bytes`, `limits.in_flight`, the `routing.*`, `breaker.*` and `session.*` keys, `otel.enabled` and the `[[backends]]` tables. Each fails startup today as an unknown key.
+- Proxying and trace export. The binary serves health and metrics on `listen` until SIGINT or SIGTERM and answers 404 to everything else. Nothing reads `otel.endpoint`.
+- The remaining keys: `auth.token`, `limits.request_body_bytes`, `limits.in_flight`, the `routing.*`, `breaker.*` and `session.*` keys, `otel.enabled` and the `[[backends]]` tables. Each fails startup today as an unknown key.
 - Part of the Error Handling Standards. Errors name the layer and the key, but there are no sentinel error types, and errors are plain text on stderr, not structured fields.
 
 **Tests**: unit tests in `config.rs` cover defaults, a minimal file, the environment overriding defaults and the file, nesting, unknown keys in the file and in the environment, the path variable not being a setting, constant agreement between `SWITCHMAN_CONFIG` and the prefix constants, and the missing-file error. `tests/check_config.rs` runs the binary for the `--check-config` scenarios.
