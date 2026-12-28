@@ -24,7 +24,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 /// Where the router listens, and everything it routes with.
 // Governing: ADR-0003, SPEC-0006 REQ "File Format and Initial Keys"
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Socket address to listen on.
@@ -57,12 +57,18 @@ impl Config {
             limits: Limits::default(),
             routing: Routing::default(),
             breaker: Breaker::default(),
-            session: Session::with_defaults(),
+            session: Session::default(),
             otel: Otel::default(),
             log: Log::default(),
             metrics: Metrics::default(),
             backends: Vec::new(),
         }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self::with_defaults()
     }
 }
 
@@ -140,7 +146,7 @@ pub struct Auth {
 
 /// Request and concurrency bounds.
 // Governing: SPEC-0006 REQ "Keys for the HTTP Server"
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
     /// Largest accepted request body, in bytes.
@@ -163,7 +169,7 @@ const UNBUILT_ROUTERS: [&str; 3] = ["least-latency", "capability-match", "cost-a
 
 /// Which router orders the backends, and the bounds of an attempt.
 // Governing: SPEC-0006 REQ "Keys for Routing"
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Routing {
     /// A built-in router: `static-priority` or `least-in-flight`.
@@ -189,7 +195,7 @@ impl Default for Routing {
 
 /// The circuit breaker every backend shares.
 // Governing: SPEC-0006 REQ "Keys for the Circuit Breaker"
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Breaker {
     /// Failed attempts in a row that open a backend's breaker.
@@ -209,7 +215,7 @@ impl Default for Breaker {
 
 /// The soft pin that keeps a session on its backend (ADR-0009).
 // Governing: SPEC-0006 REQ "Keys for Session Pinning"
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Session {
     /// Request headers that can name a session, tried in order.
@@ -222,8 +228,8 @@ pub struct Session {
     pub spill_in_flight: u32,
 }
 
-impl Session {
-    fn with_defaults() -> Self {
+impl Default for Session {
+    fn default() -> Self {
         Self {
             headers: vec!["x-session-id".to_string()],
             ttl_seconds: 3600,
@@ -270,7 +276,7 @@ pub struct Backend {
 /// OpenTelemetry export. `SWITCHMAN_OTEL__ENABLED` and
 /// `SWITCHMAN_OTEL__ENDPOINT` set it.
 // Governing: SPEC-0006 REQ "Keys for Tracing"
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Otel {
     /// Whether spans are created and exported.
@@ -289,7 +295,7 @@ impl Default for Otel {
 }
 
 /// Log output. JSON on stdout at `SWITCHMAN_LOG__LEVEL`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Log {
     /// Maximum level to emit: `error`, `warn`, `info`, `debug` or `trace`.
@@ -307,7 +313,7 @@ impl Default for Log {
 
 /// Prometheus metrics. `SWITCHMAN_METRICS__ENABLED` and
 /// `SWITCHMAN_METRICS__PATH` set them.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Metrics {
     /// Serve the metrics endpoint.
@@ -775,6 +781,11 @@ mod tests {
         )
         .expect("toml float resolves");
         assert_eq!(config.backends[0].api_key, Some(Secret("1.5".to_string())));
+    }
+
+    #[test]
+    fn the_default_and_with_defaults_agree() {
+        assert_eq!(Config::default(), Config::with_defaults());
     }
 
     #[test]
