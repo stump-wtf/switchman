@@ -1,7 +1,7 @@
 ---
 status: draft
 date: 2026-12-25
-implements: [ADR-0008]
+implements: [ADR-0008, ADR-0010]
 requires: [SPEC-0001]
 ---
 
@@ -10,6 +10,7 @@ requires: [SPEC-0001]
 ## Graph Edges
 
 - **Implements:** [ADR-0008](../../../adrs/ADR-0008-speak-the-internals-of-chat-mcp-and-a2a.md) — pluggable protocol adapters over one HTTP transport
+- **Implements:** [ADR-0010](../../../adrs/ADR-0010-agentgateway-behind-switchman-before-takeover.md) — put agentgateway behind switchman for A2A before taking it over
 - **Requires:** [SPEC-0001](../request-routing/spec.md) — request-routing, which consumes the parsed request view and capability constraints
 
 ## Overview
@@ -62,7 +63,7 @@ The shell MUST own HTTP once for all adapters: the listener, the bearer token, t
 - The listener MUST accept HTTP/1.1 and HTTP/2 on the same port, with the same behaviour.
 - Without TLS there is no version negotiation. A client uses HTTP/2 only if it starts with it ("prior knowledge"), and switchman MUST use HTTP/1.1 to an `http://` backend unless that backend is configured for HTTP/2.
 - A reset HTTP/2 stream is a client disconnect for that request alone. Other requests on the same connection MUST continue.
-- To the backend, the shell MUST forward the client's headers except the hop-by-hop ones, `Host`, `Content-Length`, `Authorization`, `Cookie` and `Origin`. The bearer token that a client presents to switchman is therefore not forwarded. A backend's own credentials come from its configuration, the `api_key` of [SPEC-0006](../configuration/spec.md).
+- To the backend, the shell MUST forward the client's headers except the hop-by-hop ones, `Host`, `Content-Length`, `Authorization`, `Cookie` and `Origin`. The bearer token that a client presents to switchman is therefore not forwarded. A backend's own credentials come from its configuration, the `api_key` of [SPEC-0006](../configuration/spec.md). The one exception is a backend with `forward_authorization`, below, under "A2A Through a Gateway".
 - To the client, the shell MUST forward the backend's headers except the hop-by-hop ones, `Set-Cookie` and every `Access-Control-*` field. Some local servers answer with `Access-Control-Allow-Origin: *`, which would undo the `Origin` rule.
 - A header is hop-by-hop when it is `Connection`, when `Connection` names it as a connection option, or when it is one of `Proxy-Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`, `Transfer-Encoding` and `Upgrade` ([RFC 9110, Section 7.6.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.1) and the hop-by-hop list of [RFC 7230, Section 6.1](https://www.rfc-editor.org/rfc/rfc7230.html#section-6.1)).
 - A request with an `Origin` header MUST be rejected with `403` unless that origin is allowed. None is allowed by default. Otherwise any web page the user opens could start agents and tools through a loopback proxy that has no token.
@@ -329,6 +330,37 @@ The table is held in memory, limited in size and age, and never written to disk.
 - **WHEN** switchman restarts and the agent has one backend
 - **THEN** the request is forwarded and answered as before
 
+### Requirement: A2A Through a Gateway
+
+An A2A backend MAY be a gateway that already authenticates callers and routes to the agent, as agentgateway does for kagent ([ADR-0010](../../../adrs/ADR-0010-agentgateway-behind-switchman-before-takeover.md)). Such a backend is the agent's only candidate, so the requirements "A2A Traffic" and "Task Ownership" apply and nothing fails over, with the agent card the one exception: it keeps the gateway's own shape, as the bullet below states. switchman MUST NOT verify the caller's token itself, and MUST NOT take over the gateway's access rules; a later ADR decides when it does.
+
+- The backend sets `forward_authorization = true` ([SPEC-0006](../configuration/spec.md)). The shell MUST forward the client's `Authorization` header to it unchanged, in place of the `api_key` rule of "Shared HTTP Transport".
+- On a route whose backend forwards authorization, switchman MUST NOT check `auth.token`. The gateway refuses a caller it does not accept. The `Origin` rule and every other inbound control still apply.
+- The shell MUST add `traceparent` to every attempt, so the agent's own spans join the request's trace when the gateway passes it on.
+- `GET /a2a/{agent}/.well-known/agent-card.json` MUST be passed through unchanged, `supportedInterfaces`, `securitySchemes` and `signatures` included. The card names the gateway, so a client that follows it bypasses switchman; that is accepted.
+- `api_key` and `forward_authorization` MUST NOT both be set on one backend. Startup MUST fail, naming the backend.
+- A request to such a backend that carries no `Authorization` header MUST still be forwarded; the gateway's own `401` is the answer.
+
+#### Scenario: Token reaches the gateway
+
+- **WHEN** `research` forwards authorization and a client sends `POST /a2a/research` with an `Authorization` header and no switchman token
+- **THEN** the gateway receives the request with the same `Authorization` header and a `traceparent` header, and no `x-session-id` value appears in any span
+
+#### Scenario: Token stays with switchman elsewhere
+
+- **WHEN** the same client sends the same header to a chat backend
+- **THEN** the backend receives no `Authorization`
+
+#### Scenario: Both credentials configured
+
+- **WHEN** a backend sets `api_key` and `forward_authorization = true`
+- **THEN** startup fails with an error that names the backend
+
+#### Scenario: Gateway refuses the caller
+
+- **WHEN** the gateway answers `401`
+- **THEN** the client receives that response unchanged, and the attempt span records `error.type`
+
 ### Requirement: MCP Traffic
 
 The MCP adapter MUST serve each configured MCP server under `POST /mcp/{server}`. `{server}` is a name the operator gives to one or more interchangeable backends. Requests are forwarded as received: tools are not renamed and the listings of different servers are not merged.
@@ -436,7 +468,7 @@ switchman is a loopback-or-LAN homelab proxy: it listens on `127.0.0.1:8080` by 
 
 ### Authentication
 
-The token is the `auth.token` setting of [SPEC-0006](../configuration/spec.md). When it is configured, every request to a route that an adapter declares MUST present it (for example `Authorization: Bearer <token>`); a missing or wrong token MUST be rejected before routing. When no token is configured, the proxy MUST refuse to start on a non-loopback address, so the open endpoint is reachable from the host alone. The authenticated identity, when one is established, feeds the request view (`switchman.auth.identity`).
+The token is the `auth.token` setting of [SPEC-0006](../configuration/spec.md). When it is configured, every request to a route that an adapter declares MUST present it (for example `Authorization: Bearer <token>`); a missing or wrong token MUST be rejected before routing. The exception is a route whose backend forwards authorization ("A2A Through a Gateway"): there the gateway authenticates the caller and switchman checks no token. When no token is configured, the proxy MUST refuse to start on a non-loopback address, so the open endpoint is reachable from the host alone. The authenticated identity, when one is established, feeds the request view (`switchman.auth.identity`).
 
 ### Rate Limiting
 

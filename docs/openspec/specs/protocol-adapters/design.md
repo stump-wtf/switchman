@@ -90,6 +90,14 @@ enum Effect { Commit, Answer, Fail, End, Neutral }
 - Asking every backend who has the task: possible after a restart, since `GetTask` only reads. Left open.
 - A file or database: rejected, switchman has none.
 
+### agentgateway is the A2A backend until switchman can take over
+
+**Choice**: An A2A backend is agentgateway, one per agent, with `forward_authorization = true`; the caller's token passes through and switchman checks none ([ADR-0010](../../../adrs/ADR-0010-agentgateway-behind-switchman-before-takeover.md)).
+**Rationale**: The agents are kagent agents reached only through agentgateway, which authenticates callers and enforces per-group access. That is security code, and the shell is not verified (ADR-0001). Passing the token through puts every A2A request in a trace without moving a security decision into switchman.
+**Alternatives considered**:
+- Each kagent agent as a backend, switchman taking over token verification, the access map and the agent cards: rejected for now, and reserved for a superseding ADR once the conditions ADR-0010 lists are built.
+- No A2A in switchman: rejected, the MVP needs A2A traces in Lattice.
+
 ### One HTTP transport, both versions
 
 **Choice**: `axum` serves HTTP/1.1 and HTTP/2 on one port, and one `reqwest` client holds the connection pool to the backends. Adapters receive that client and never build one.
