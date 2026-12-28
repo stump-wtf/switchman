@@ -1,7 +1,7 @@
 ---
 status: draft
 date: 2026-12-25
-implements: [ADR-0003]
+implements: [ADR-0003, ADR-0010]
 ---
 
 # SPEC-0006: Configuration
@@ -9,6 +9,7 @@ implements: [ADR-0003]
 ## Graph Edges
 
 - **Implements:** [ADR-0003](../../../adrs/ADR-0003-layered-12-factor-configuration.md) — layered 12-factor configuration with clap and figment
+- **Implements:** [ADR-0010](../../../adrs/ADR-0010-agentgateway-behind-switchman-before-takeover.md) — put agentgateway behind switchman for A2A before taking it over
 
 ## Overview
 

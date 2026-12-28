@@ -1,7 +1,7 @@
 ---
 status: draft
 date: 2026-12-25
-implements: [ADR-0008]
+implements: [ADR-0008, ADR-0010]
 requires: [SPEC-0001]
 ---
 
@@ -10,6 +10,7 @@ requires: [SPEC-0001]
 ## Graph Edges
 
 - **Implements:** [ADR-0008](../../../adrs/ADR-0008-speak-the-internals-of-chat-mcp-and-a2a.md) — pluggable protocol adapters over one HTTP transport
+- **Implements:** [ADR-0010](../../../adrs/ADR-0010-agentgateway-behind-switchman-before-takeover.md) — put agentgateway behind switchman for A2A before taking it over
 - **Requires:** [SPEC-0001](../request-routing/spec.md) — request-routing, which consumes the parsed request view and capability constraints
 
 ## Overview
