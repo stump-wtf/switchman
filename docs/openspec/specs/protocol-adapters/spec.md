@@ -331,7 +331,7 @@ The table is held in memory, limited in size and age, and never written to disk.
 
 ### Requirement: A2A Through a Gateway
 
-An A2A backend MAY be a gateway that already authenticates callers and routes to the agent, as agentgateway does for kagent ([ADR-0010](../../../adrs/ADR-0010-agentgateway-behind-switchman-before-takeover.md)). Such a backend is the agent's only candidate, so the requirements "A2A Traffic" and "Task Ownership" apply unchanged and nothing fails over. switchman MUST NOT verify the caller's token itself, and MUST NOT take over the gateway's access rules; a later ADR decides when it does.
+An A2A backend MAY be a gateway that already authenticates callers and routes to the agent, as agentgateway does for kagent ([ADR-0010](../../../adrs/ADR-0010-agentgateway-behind-switchman-before-takeover.md)). Such a backend is the agent's only candidate, so the requirements "A2A Traffic" and "Task Ownership" apply and nothing fails over, with the agent card the one exception: it keeps the gateway's own shape, as the bullet below states. switchman MUST NOT verify the caller's token itself, and MUST NOT take over the gateway's access rules; a later ADR decides when it does.
 
 - The backend sets `forward_authorization = true` ([SPEC-0006](../configuration/spec.md)). The shell MUST forward the client's `Authorization` header to it unchanged, in place of the `api_key` rule of "Shared HTTP Transport".
 - On a route whose backend forwards authorization, switchman MUST NOT check `auth.token`. The gateway refuses a caller it does not accept. The `Origin` rule and every other inbound control still apply.
