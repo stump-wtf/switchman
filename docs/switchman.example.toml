@@ -1,0 +1,55 @@
+# A complete switchman configuration, as the tests load it. Copy it and cut
+# what you do not need: every key here has a default, and the binary runs
+# with no file at all.
+#
+# @joestump 12/28/2026 - Added with the proxy's configuration keys.
+
+listen = "127.0.0.1:8080"
+
+# Set a token to serve any address but loopback. Prefer the environment:
+# SWITCHMAN_AUTH__TOKEN.
+[auth]
+# token = "..."
+
+[limits]
+request_body_bytes = 8388608   # 8 MiB
+in_flight = 256
+
+[routing]
+router = "least-in-flight"     # or "static-priority"
+retries_per_candidate = 0
+connect_timeout_seconds = 5
+attempt_timeout_seconds = 600
+
+[breaker]
+failures = 3
+open_seconds = 30
+
+[session]
+headers = ["x-session-id"]
+ttl_seconds = 3600
+max_entries = 10000
+spill_in_flight = 4
+
+[otel]
+enabled = true
+endpoint = "http://127.0.0.1:4318"   # OTLP/JSON; spans go to /v1/traces
+
+# Chat backends, in static priority order.
+[[backends]]
+name = "gpu-0"
+url = "http://127.0.0.1:8001/v1"    # "/chat/completions" is appended
+api_key = "change-me"               # optional, secret, masked like auth.token
+models = [{ name = "qwen4-35b-a3b", upstream = "qwen4-35b-a3b", context_length = 131072 }]
+
+[[backends]]
+name = "gpu-1"
+url = "http://127.0.0.1:8002/v1"
+models = [{ name = "qwen4-35b-a3b", context_length = 131072 }]
+
+# An A2A agent through agentgateway, which checks the caller's own token.
+[[backends]]
+name = "research"
+url = "https://a2a.stump.rocks/agents/kagent/research"
+agent = "research"                  # serves /a2a/research
+forward_authorization = true

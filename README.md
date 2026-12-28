@@ -37,7 +37,25 @@ Configuration is layered, each layer overriding the one before it:
 4. Flags.
 
 Unknown settings are rejected, so a typo fails at startup instead of being
-silently ignored. The binary runs with no file at all:
+silently ignored. A complete, commented file is in
+[`docs/switchman.example.toml`](docs/switchman.example.toml); the sections are:
+
+| Section | Holds |
+|---|---|
+| `auth` | `token`, the bearer token clients present. A secret |
+| `limits` | `request_body_bytes`, `in_flight` |
+| `routing` | `router` (`static-priority` or `least-in-flight`), `retries_per_candidate`, `connect_timeout_seconds`, `attempt_timeout_seconds` |
+| `breaker` | `failures`, `open_seconds` |
+| `session` | `headers`, `ttl_seconds`, `max_entries`, `spill_in_flight` |
+| `otel` | `enabled`, `endpoint` (OTLP/JSON, default `http://127.0.0.1:4318`) |
+| `backends` | One `[[backends]]` table per upstream: `name`, `url`, optional `api_key` and `agent`, `forward_authorization`, and `models` |
+
+`auth.token` and a backend's `api_key` are secrets. `--check-config` prints
+`<set>` for each and never the value, and no log line or error carries one.
+Backends are set in the file; `[[backends]]` cannot yet be given from the
+environment.
+
+The binary runs with no file at all:
 
 ```sh
 switchman --check-config

@@ -309,18 +309,20 @@ This is what the code on `main` does. Anything else in this specification is a r
 
 **Implemented**
 
-- `crates/switchman/src/config.rs` defines `Config { listen, otel, log, metrics }`, `Otel { endpoint }`, `Log { level }` and `Metrics { enabled, path }`, all `#[serde(default, deny_unknown_fields)]`. `validate` rejects an unknown `log.level` and an unusable `metrics.path`. `with_defaults()` supplies `127.0.0.1:8080` and an `otel.endpoint` on the OTLP/gRPC port rather than the OTLP/HTTP port this specification requires; a unit test asserts that old value. The change that implements this specification moves both.
+- `crates/switchman/src/config.rs` defines `Config { listen, auth, limits, routing, breaker, session, otel, log, metrics, backends }` and the section structs, all `#[serde(default, deny_unknown_fields)]` (`Backend` and `Model` require their keys). `Otel` defaults to `enabled = true` and `http://127.0.0.1:4318`. `Secret` wraps `auth.token` and a backend's `api_key`; its `Debug` and `Serialize` print a placeholder.
+- `validate` rejects an unknown `log.level`, an unusable `metrics.path`, a zero where only a positive value works, a router that is not built or unknown, an empty `session.headers`, and each fault of the Backends requirement. A backend's error names it as `backends[<name>]`.
 - `load()` builds the figment chain for the first three layers: defaults, optional `Toml::file_exact`, `Env::prefixed("SWITCHMAN_").split("__")` with the `CONFIG` key filtered out.
 - `crates/switchman/src/main.rs` defines the clap `Cli`: `--config`/`-c` with `env = "SWITCHMAN_CONFIG"`, and `--check-config`, which prints the resolved config as pretty TOML. The exit code is `ExitCode::SUCCESS` or `ExitCode::FAILURE`.
+- `docs/switchman.example.toml` is a complete configuration that a unit test loads.
 
 **Not implemented**
 
 - The flag layer. There are no flags for single settings, so nothing overrides the environment.
-- Proxying and trace export. The binary serves health and metrics on `listen` until SIGINT or SIGTERM and answers 404 to everything else. Nothing reads `otel.endpoint`.
-- The remaining keys: `auth.token`, `limits.request_body_bytes`, `limits.in_flight`, the `routing.*`, `breaker.*` and `session.*` keys, `otel.enabled` and the `[[backends]]` tables. Each fails startup today as an unknown key.
-- Part of the Error Handling Standards. Errors name the layer and the key, but there are no sentinel error types, and errors are plain text on stderr, not structured fields.
+- Proxying and trace export. The binary serves health and metrics on `listen` until SIGINT or SIGTERM and answers 404 to everything else. Nothing reads `otel.*`, `auth.*`, `limits.*`, `routing.*`, `breaker.*`, `session.*` or `backends` yet.
+- `[[backends]]` from the environment. See the Open Questions of [design.md](design.md).
+- Part of the Error Handling Standards. Errors name the key, and a backend's error names the backend, but there are no sentinel error types, and errors are plain text on stderr, not structured fields.
 
-**Tests**: unit tests in `config.rs` cover defaults, a minimal file, the environment overriding defaults and the file, nesting, unknown keys in the file and in the environment, the path variable not being a setting, constant agreement between `SWITCHMAN_CONFIG` and the prefix constants, and the missing-file error. `tests/check_config.rs` runs the binary for the `--check-config` scenarios.
+**Tests**: unit tests in `config.rs` cover the defaults of every section against this specification, every section set from the environment, a token of digits kept as a string, secrets absent from the rendered TOML, the `Debug` output and an error, the example file, each backend fault naming its backend, unknown keys inside a backend and a model, and the earlier cases: a minimal file, the environment overriding defaults and the file, nesting, unknown keys in the file and in the environment, the path variable not being a setting, constant agreement between `SWITCHMAN_CONFIG` and the prefix constants, and the missing-file error. `tests/check_config.rs` runs the binary for the `--check-config` scenarios.
 
 ## Implementation Notes
 
