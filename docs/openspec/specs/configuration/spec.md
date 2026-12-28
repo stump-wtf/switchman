@@ -214,7 +214,7 @@ A backend MUST be configured as one `[[backends]]` table with these keys:
 | `name` | string | required | Unique among the backends. The order of the tables is the static priority order |
 | `url` | string | required | Base URL of the backend. For a chat backend `/chat/completions` is appended |
 | `api_key` | string, secret | unset | The backend's own key, sent to the backend in place of the client's token |
-| `models` | array of tables | required | The models the backend serves. A backend without models fails startup |
+| `models` | array of tables | required | The models the backend serves. A chat backend without models fails startup; an A2A backend named by `agent` needs none |
 | `agent` | string | unset | The A2A agent this backend serves, and the `{agent}` of its `/a2a/{agent}` route. Unset means a chat backend ([ADR-0010](../../../adrs/ADR-0010-agentgateway-behind-switchman-before-takeover.md)) |
 | `forward_authorization` | boolean | `false` | Forward the client's `Authorization` header to the backend instead of an `api_key`. Allowed only with `agent`, and not with `api_key` |
 
@@ -230,7 +230,7 @@ models = [{ name = "qwen", upstream = "qwen-35b", context_length = 131072 }]
 
 [[backends]]
 name = "research"                         # an A2A agent through agentgateway
-url = "https://a2a.stump.rocks/agents/research"  # the gateway, not the agent's own service
+url = "https://a2a.stump.rocks/agents/kagent/research"  # the gateway at its <namespace>/<name> path, not the agent's own service
 agent = "research"                         # serves /a2a/research
 forward_authorization = true               # the gateway checks the caller's token
 ```
@@ -251,7 +251,7 @@ How an MCP server names itself in a backend is not decided yet; see the Open Que
 
 #### Scenario: Backend without models
 
-- **WHEN** a backend has no `models`
+- **WHEN** a chat backend has no `models`
 - **THEN** startup fails with an error that names the backend
 
 #### Scenario: Forwarded authorization without an agent
