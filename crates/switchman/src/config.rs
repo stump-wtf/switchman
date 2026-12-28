@@ -70,7 +70,7 @@ impl Config {
 /// key. `Debug` and `Serialize` show a placeholder, so no log line, error or
 /// `--check-config` run can carry the value. It is read from any layer and
 /// kept as a string, because figment parses an environment value of digits as
-/// a number.
+/// a number, and a value with a decimal point as a float.
 // Governing: SPEC-0006 REQ "Keys for the HTTP Server"
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(String);
@@ -110,6 +110,9 @@ impl<'de> Deserialize<'de> for Secret {
                 Ok(Secret(value.to_string()))
             }
 
+            /// A TOML file carries a float without quotes, and figment reads
+            /// an environment value with a decimal point as one. Its shortest
+            /// round-tripping form is what the proxy sends.
             fn visit_f64<E: de::Error>(self, value: f64) -> Result<Secret, E> {
                 Ok(Secret(value.to_string()))
             }
@@ -137,7 +140,7 @@ pub struct Auth {
 
 /// Request and concurrency bounds.
 // Governing: SPEC-0006 REQ "Keys for the HTTP Server"
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
     /// Largest accepted request body, in bytes.
@@ -160,7 +163,7 @@ const UNBUILT_ROUTERS: [&str; 3] = ["least-latency", "capability-match", "cost-a
 
 /// Which router orders the backends, and the bounds of an attempt.
 // Governing: SPEC-0006 REQ "Keys for Routing"
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Routing {
     /// A built-in router: `static-priority` or `least-in-flight`.
@@ -186,7 +189,7 @@ impl Default for Routing {
 
 /// The circuit breaker every backend shares.
 // Governing: SPEC-0006 REQ "Keys for the Circuit Breaker"
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Breaker {
     /// Failed attempts in a row that open a backend's breaker.
@@ -267,7 +270,7 @@ pub struct Backend {
 /// OpenTelemetry export. `SWITCHMAN_OTEL__ENABLED` and
 /// `SWITCHMAN_OTEL__ENDPOINT` set it.
 // Governing: SPEC-0006 REQ "Keys for Tracing"
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Otel {
     /// Whether spans are created and exported.
@@ -286,7 +289,7 @@ impl Default for Otel {
 }
 
 /// Log output. JSON on stdout at `SWITCHMAN_LOG__LEVEL`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Log {
     /// Maximum level to emit: `error`, `warn`, `info`, `debug` or `trace`.
@@ -304,7 +307,7 @@ impl Default for Log {
 
 /// Prometheus metrics. `SWITCHMAN_METRICS__ENABLED` and
 /// `SWITCHMAN_METRICS__PATH` set them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Metrics {
     /// Serve the metrics endpoint.
@@ -757,6 +760,21 @@ mod tests {
         )
         .expect("a float api_key resolves");
         assert_eq!(config.backends[0].api_key, Some(Secret("2.25".to_string())));
+    }
+
+    #[test]
+    fn a_token_of_a_float_shape_is_kept_as_the_string() {
+        // figment reads an environment value with a decimal point as a float.
+        let config = load_with_env("SWITCHMAN_AUTH__TOKEN", "1234.5678").expect("float resolves");
+        assert_eq!(config.auth.token, Some(Secret("1234.5678".to_string())));
+        // A TOML file carries a float without quotes.
+        let config = load_text(
+            "float-token.toml",
+            "[[backends]]\nname = \"gpu-0\"\nurl = \"http://a/v1\"\n\
+             api_key = 1.5\nmodels = [{ name = \"m\" }]\n",
+        )
+        .expect("toml float resolves");
+        assert_eq!(config.backends[0].api_key, Some(Secret("1.5".to_string())));
     }
 
     #[test]

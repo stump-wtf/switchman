@@ -138,7 +138,7 @@ Environment variables mirror the schema, with `__` for nesting: `SWITCHMAN_LISTE
 | `limits.request_body_bytes` | integer | `8388608` (8 MiB) | Largest accepted request body |
 | `limits.in_flight` | integer | `256` | Global cap on in-flight proxied requests |
 
-`auth.token` is a secret. `--check-config` MUST show whether it is set but print a placeholder instead of its value, and no error, log line or span MAY contain the value. A token made of digits only MUST be accepted from every layer.
+`auth.token` is a secret. `--check-config` MUST show whether it is set but print a placeholder instead of its value, and no error, log line or span MAY contain the value. A token made of digits only MUST be accepted from every layer, and a token shaped like a float — one carrying a decimal point — MUST be kept as the string the proxy sends.
 
 `limits.in_flight` is the cap that the Rate Limiting section of [SPEC-0001](../request-routing/spec.md) requires: a proxied request that arrives while `limits.in_flight` proxied requests are in flight MUST receive `503` with code `overloaded`, before any backend is contacted. `/healthz` and `/v1/models` reach no backend and MUST NOT count towards it.
 
@@ -322,7 +322,7 @@ This is what the code on `main` does. Anything else in this specification is a r
 - `[[backends]]` from the environment. See the Open Questions of [design.md](design.md).
 - Part of the Error Handling Standards. Errors name the key, and a backend's error names the backend, but there are no sentinel error types, and errors are plain text on stderr, not structured fields.
 
-**Tests**: unit tests in `config.rs` cover the defaults of every section against this specification, every section set from the environment, a token of digits kept as a string, secrets absent from the rendered TOML, the `Debug` output and an error, the example file, each backend fault naming its backend, unknown keys inside a backend and a model, and the earlier cases: a minimal file, the environment overriding defaults and the file, nesting, unknown keys in the file and in the environment, the path variable not being a setting, constant agreement between `SWITCHMAN_CONFIG` and the prefix constants, and the missing-file error. `tests/check_config.rs` runs the binary for the `--check-config` scenarios.
+**Tests**: unit tests in `config.rs` cover the defaults of every section against this specification, every section set from the environment, a token of digits kept as a string, a token of a float shape kept as the string the proxy sends, secrets absent from the rendered TOML, the `Debug` output and an error, the example file, each backend fault naming its backend, unknown keys inside a backend and a model, and the earlier cases: a minimal file, the environment overriding defaults and the file, nesting, unknown keys in the file and in the environment, the path variable not being a setting, constant agreement between `SWITCHMAN_CONFIG` and the prefix constants, and the missing-file error. `tests/check_config.rs` runs the binary for the `--check-config` scenarios.
 
 ## Implementation Notes
 
