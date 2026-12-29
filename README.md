@@ -5,9 +5,12 @@ homelab. What LLDAP is to LDAP and PocketID are to Keycloak: one binary and a
 small config file, no database, no admin console.
 
 **Status: pre-alpha.** What runs today: layered configuration, a verified
-failover state machine, health and readiness endpoints, JSON logs and a
-Prometheus scrape. Routing, policy, classification, tracing and the proxy
-itself land in later changes, so nothing is proxied yet.
+failover state machine, health and readiness endpoints, JSON logs, a
+Prometheus scrape, and the inbound controls for every route a protocol
+adapter declares: bearer token, the `Origin` rule, the body size limit, the
+in-flight cap and security headers, on HTTP/1.1 and HTTP/2 alike. No adapter
+is compiled in yet, and routing, policy, classification, tracing and the
+proxy itself land in later changes, so nothing is proxied yet.
 
 ## What it will do
 
@@ -50,6 +53,15 @@ silently ignored. A complete, commented file is in
 | `otel` | `enabled`, `endpoint` (OTLP/JSON, default `http://127.0.0.1:4318`), `span_filter` (which spans are exported) |
 | `backends` | One `[[backends]]` table per upstream: `name`, `url`, optional `api_key` and `agent`, `forward_authorization`, and `models` |
 
+Without `auth.token` the binary serves loopback addresses only: a `listen`
+such as `0.0.0.0:9000` without a token is refused at startup with one line
+on stderr. `--check-config` still prints such a configuration, because the
+rule belongs to the server. Once a token is set, every route an adapter
+declares answers `401` without it, before the body is read; a request that
+carries an `Origin` header answers `403`, since no origin is allowed by
+default; a body over `limits.request_body_bytes` answers `413`; and a request
+over `limits.in_flight` answers `503` until a stream in progress ends.
+
 `auth.token` and a backend's `api_key` are secrets. `--check-config` prints
 `<set>` for each and never the value, and no log line or error carries one.
 Backends are set in the file; `[[backends]]` cannot yet be given from the
@@ -77,7 +89,14 @@ On the listen address it serves:
 | `/readyz` | Readiness: it accepts traffic. |
 | `/metrics` | Prometheus scrape, text format. Off with `SWITCHMAN_METRICS__ENABLED=false`. |
 
-Everything else is a 404. The process stops cleanly on SIGINT or SIGTERM and
+The specifications do not define `/metrics`; it keeps its existing behaviour
+and is served without a token. Everything else is a 404 until an adapter
+declares it.
+
+Every response carries `Content-Security-Policy: default-src 'none'`,
+`X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and
+`Referrer-Policy: no-referrer`. Both HTTP/1.1 and HTTP/2 (prior knowledge)
+are accepted on the same port. The process stops cleanly on SIGINT or SIGTERM and
 finishes requests already in flight.
 
 ### Container
