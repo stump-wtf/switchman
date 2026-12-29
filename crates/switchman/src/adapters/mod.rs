@@ -15,9 +15,12 @@
 //   (`adapters/chat.rs`), the request view's role census and tool names, and
 //   `TopFields`, the one read of a body's top level that keeps every field's
 //   exact text and refuses a key read twice.
+// @joestump 12/29/2026 - Added for issue #22: `adapters/sse.rs`, the SSE
+//   frame splitter and the classifier that gives each frame its effect.
 
 pub mod chat;
 pub mod contract;
+pub mod sse;
 #[cfg(test)]
 pub mod testing;
 
