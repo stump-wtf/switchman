@@ -18,6 +18,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 // @joestump-agent 12/25/2026 - Added with the scaffold.
 // @joestump 12/28/2026 - Added the keys the proxy needs: auth, limits,
 //   routing, breaker, session, backends, otel.enabled, and the Secret type.
+// @joestump 12/28/2026 - Added otel.span_filter, validated like log.level so
+//   a filter that does not parse fails under --check-config.
 // @review-agent 12/28/2026 - Secret now reads a float too, because figment
 //   hands an environment value with a decimal point to the deserializer as
 //   an f64.
@@ -282,8 +284,8 @@ pub struct Backend {
     pub forward_authorization: bool,
 }
 
-/// OpenTelemetry export. `SWITCHMAN_OTEL__ENABLED` and
-/// `SWITCHMAN_OTEL__ENDPOINT` set it.
+/// OpenTelemetry export. `SWITCHMAN_OTEL__ENABLED`,
+/// `SWITCHMAN_OTEL__ENDPOINT` and `SWITCHMAN_OTEL__SPAN_FILTER` set it.
 // Governing: SPEC-0006 REQ "Keys for Tracing"
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -292,6 +294,10 @@ pub struct Otel {
     pub enabled: bool,
     /// OTLP/JSON collector. Spans go to `{endpoint}/v1/traces`.
     pub endpoint: String,
+    /// Which spans are exported, as `RUST_LOG` style directives such as
+    /// `switchman=info,hyper=debug` or a bare level like `trace`. Independent
+    /// of `log.level` and of `RUST_LOG`, which decide the logs alone.
+    pub span_filter: String,
 }
 
 impl Default for Otel {
@@ -299,6 +305,10 @@ impl Default for Otel {
         Self {
             enabled: true,
             endpoint: "http://127.0.0.1:4318".to_string(),
+            // `info` alone would also admit every dependency's spans, and
+            // hyper, h2 and tokio open a TRACE span for nearly everything
+            // they do. Only switchman's own spans are exported by default.
+            span_filter: "switchman=info".to_string(),
         }
     }
 }
@@ -380,6 +390,21 @@ fn validate(config: Config) -> Result<Config, Box<figment::Error>> {
             format!(
                 "not error, warn, info, debug or trace: {}",
                 config.log.level
+            ),
+        ));
+    }
+    // Governing: ADR-0007, SPEC-0004 REQ "One Request Span Per Inbound Request"
+    //
+    // An empty directive set parses and then exports nothing at all, so it
+    // is refused like a filter that does not parse.
+    if config.otel.span_filter.trim().is_empty()
+        || tracing_subscriber::filter::EnvFilter::try_new(&config.otel.span_filter).is_err()
+    {
+        return Err(at(
+            "otel.span_filter",
+            format!(
+                "not a filter directive such as switchman=info: {}",
+                config.otel.span_filter
             ),
         ));
     }
@@ -532,7 +557,7 @@ fn usable_metrics_path(path: &str) -> Result<(), &'static str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::PathBuf;
     use std::sync::Mutex;
 
@@ -540,7 +565,7 @@ mod tests {
 
     /// Serializes tests that read or write `SWITCHMAN_*`, since the process
     /// environment is global to the test binary.
-    static ENV: Mutex<()> = Mutex::new(());
+    pub(crate) static ENV: Mutex<()> = Mutex::new(());
 
     /// Loads with no file while an environment variable is set, and removes
     /// the variable again however the load goes.
@@ -740,6 +765,7 @@ mod tests {
             ("SWITCHMAN_SESSION__SPILL_IN_FLIGHT", "2"),
             ("SWITCHMAN_SESSION__MAX_ENTRIES", "50"),
             ("SWITCHMAN_OTEL__ENABLED", "false"),
+            ("SWITCHMAN_OTEL__SPAN_FILTER", "trace"),
         ];
         // SAFETY: no other test touches the environment while the lock is held.
         unsafe {
@@ -757,6 +783,42 @@ mod tests {
         assert_eq!(config.session.spill_in_flight, 2);
         assert_eq!(config.session.max_entries, 50);
         assert!(!config.otel.enabled);
+        assert_eq!(config.otel.span_filter, "trace");
+    }
+
+    #[test]
+    fn span_filter_defaults_to_switchman_spans_at_info() {
+        assert_eq!(Config::with_defaults().otel.span_filter, "switchman=info");
+    }
+
+    #[test]
+    fn a_span_filter_that_cannot_be_used_is_refused() {
+        // key, value, what the error names
+        let tests = [
+            (
+                "SWITCHMAN_OTEL__SPAN_FILTER",
+                "switchman=verbose",
+                "switchman=verbose",
+            ),
+            ("SWITCHMAN_OTEL__SPAN_FILTER", "a=b=c", "a=b=c"),
+            ("SWITCHMAN_OTEL__SPAN_FILTER", "   ", "otel.span_filter"),
+        ];
+        for (key, value, named) in tests {
+            let err = load_with_env(key, value).unwrap_err().to_string();
+            assert!(
+                err.contains("otel.span_filter") && err.contains(named),
+                "{key}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn span_filter_directives_are_accepted() {
+        for value in ["trace", "info,hyper=off", "switchman=debug,tower=trace"] {
+            let config = load_with_env("SWITCHMAN_OTEL__SPAN_FILTER", value)
+                .unwrap_or_else(|err| panic!("{value} is a valid filter: {err}"));
+            assert_eq!(config.otel.span_filter, value);
+        }
     }
 
     #[test]

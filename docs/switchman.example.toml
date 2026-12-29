@@ -34,6 +34,7 @@ spill_in_flight = 4
 [otel]
 enabled = true
 endpoint = "http://127.0.0.1:4318"   # OTLP/JSON; spans go to /v1/traces
+span_filter = "switchman=info"     # spans exported: RUST_LOG syntax, independent of log.level
 
 # Chat backends, in static priority order.
 [[backends]]

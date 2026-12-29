@@ -116,6 +116,7 @@ The config file format MUST be TOML. The schema MUST contain exactly the keys be
 | `session.spill_in_flight` | integer | `4` | Difference in requests in flight at which a pinned backend spills |
 | `otel.enabled` | boolean | `true` | Whether spans are created and exported; see [Keys for Tracing](#requirement-keys-for-tracing) |
 | `otel.endpoint` | string | `http://127.0.0.1:4318` | OTLP/JSON collector; spans go to `{otel.endpoint}/v1/traces` (see [SPEC-0004](../decision-tracing/spec.md)) |
+| `otel.span_filter` | string | `switchman=info` | Which spans are exported, as `RUST_LOG` style directives. `info` and above from switchman's own targets by default; a bare level such as `trace` exports every span, dependencies included. Independent of `log.level` and `RUST_LOG` |
 | `log.level` | string | `info` | Most detailed level logged: `error`, `warn`, `info`, `debug` or `trace`. `RUST_LOG` overrides it |
 | `metrics.enabled` | boolean | `true` | Whether metrics are recorded and served |
 | `metrics.path` | string | `/metrics` | Path of the Prometheus scrape: a plain path that no health endpoint uses |
@@ -309,8 +310,8 @@ This is what the code on `main` does. Anything else in this specification is a r
 
 **Implemented**
 
-- `crates/switchman/src/config.rs` defines `Config { listen, auth, limits, routing, breaker, session, otel, log, metrics, backends }` and the section structs, all `#[serde(default, deny_unknown_fields)]` (`Backend` and `Model` require their keys). `Otel` defaults to `enabled = true` and `http://127.0.0.1:4318`. `Secret` wraps `auth.token` and a backend's `api_key`; its `Debug` and `Serialize` print a placeholder.
-- `validate` rejects an unknown `log.level`, an unusable `metrics.path`, a zero where only a positive value works, a router that is not built or unknown, an empty `session.headers`, and each fault of the Backends requirement. A backend's error names it as `backends[<name>]`.
+- `crates/switchman/src/config.rs` defines `Config { listen, auth, limits, routing, breaker, session, otel, log, metrics, backends }` and the section structs, all `#[serde(default, deny_unknown_fields)]` (`Backend` and `Model` require their keys). `Otel` defaults to `enabled = true`, `http://127.0.0.1:4318` and `span_filter = "switchman=info"`. `Secret` wraps `auth.token` and a backend's `api_key`; its `Debug` and `Serialize` print a placeholder.
+- `validate` rejects an unknown `log.level`, an `otel.span_filter` that is empty or does not parse as filter directives, an unusable `metrics.path`, a zero where only a positive value works, a router that is not built or unknown, an empty `session.headers`, and each fault of the Backends requirement. A backend's error names it as `backends[<name>]`.
 - `load()` builds the figment chain for the first three layers: defaults, optional `Toml::file_exact`, `Env::prefixed("SWITCHMAN_").split("__")` with the `CONFIG` key filtered out.
 - `crates/switchman/src/main.rs` defines the clap `Cli`: `--config`/`-c` with `env = "SWITCHMAN_CONFIG"`, and `--check-config`, which prints the resolved config as pretty TOML. The exit code is `ExitCode::SUCCESS` or `ExitCode::FAILURE`.
 - `docs/switchman.example.toml` is a complete configuration that a unit test loads.
