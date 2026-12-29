@@ -9,6 +9,9 @@
 // @joestump 12/28/2026 - Added for issue #18: shared transport, header
 //   rules in both directions, typed errors naming the backend, and tests
 //   against a real local listener.
+// @joestump-agent 12/28/2026 - The reqwest cause kept as `source()` drops
+//   its URL too: the redacted Debug covered only the outer error, and the
+//   cause still printed the request URL with any query credential.
 
 use std::fmt;
 use std::time::Duration;
@@ -81,6 +84,9 @@ impl UpstreamError {
     /// belongs to the proxy.
     fn on_send(backend: &str, source: reqwest::Error) -> Self {
         let backend = backend.to_string();
+        // The cause is kept as `source()`, and a reporter that walks the
+        // chain prints it: without its URL it cannot leak a query credential.
+        let source = source.without_url();
         if source.is_timeout() {
             Self::ConnectTimedOut { backend, source }
         } else if source.is_connect() {
@@ -94,7 +100,7 @@ impl UpstreamError {
     fn on_chunk(backend: &str, source: reqwest::Error) -> Self {
         Self::BodyReadFailed {
             backend: backend.to_string(),
-            source,
+            source: source.without_url(),
         }
     }
 }
@@ -814,6 +820,18 @@ mod tests {
         assert!(!debug.contains("sekret"), "{debug}");
         assert!(!debug.contains("http://"), "{debug}");
         assert!(debug.contains("test-backend"), "{debug}");
+        // A reporter that walks the cause chain prints each source, so the
+        // reqwest cause must not carry the URL either.
+        let mut cause = std::error::Error::source(&err);
+        let mut causes = 0;
+        while let Some(source) = cause {
+            let rendered = format!("{source} {source:?}");
+            assert!(!rendered.contains("sekret"), "{rendered}");
+            assert!(!rendered.contains("http://"), "{rendered}");
+            cause = source.source();
+            causes += 1;
+        }
+        assert!(causes >= 1, "the reqwest cause is kept as the source");
     }
 
     #[test]
