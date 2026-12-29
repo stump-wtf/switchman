@@ -955,6 +955,11 @@ pub mod failover {
 /// @joestump 12/28/2026 - Added.
 pub mod routing;
 
+/// The session pin of ADR-0009, as a pure function over a router's list.
+///
+/// @joestump 12/28/2026 - Added.
+pub mod session;
+
 #[cfg(test)]
 mod tests {
     use super::failover::{BackendId, Event, FailoverState, Outcome};
