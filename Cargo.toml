@@ -12,11 +12,17 @@ license = "MIT"
 clap = { version = "4", features = ["derive", "env"] }
 figment = { version = "0.10", features = ["env", "toml"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 toml = "0.9"
 axum = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+opentelemetry = { version = "0.33", default-features = false, features = ["trace", "internal-logs"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "internal-logs"] }
+# JSON over HTTP only: no tonic, no protobuf on the wire. Lattice reads nothing else.
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-json", "reqwest-blocking-client", "internal-logs"] }
+tracing-opentelemetry = { version = "0.34", default-features = false }
 metrics = "0.24"
 metrics-exporter-prometheus = "0.17"
 metrics-process = "2"
