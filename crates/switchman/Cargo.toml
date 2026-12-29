@@ -26,7 +26,13 @@ opentelemetry_sdk.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# The decision core: routing, the failover machine and the guard rules the
+# proxy handler drives (ADR-0001).
+switchman-core = { path = "../switchman-core" }
 subtle.workspace = true
+# The body after commit is a stream the listener polls, so dropping it
+# cancels the upstream request (SPEC-0001 Concurrency Safety).
+tokio-stream.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tracing-opentelemetry.workspace = true
@@ -37,5 +43,4 @@ tracing.workspace = true
 libc.workspace = true
 proptest.workspace = true
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
-tokio-stream.workspace = true
 tower.workspace = true
