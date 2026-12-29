@@ -226,8 +226,8 @@ pub mod breaker {
 
     /// The result of a successful attempt with trial id `id`. A closed breaker
     /// forgets its failures. A half-open trial's own success closes the
-    /// breaker; a success with any other id changes a half-open breaker. A
-    /// success that arrives while the breaker is still open, before its
+    /// breaker; a success with any other id leaves a half-open breaker as it
+    /// is. A success that arrives while the breaker is still open, before its
     /// deadline, is ignored and the breaker stays open with the same deadline;
     /// once the deadline has passed it closes the breaker.
     pub open spec fn on_success_spec(state: Breaker, now: u64, id: u64) -> (next: Breaker) {
