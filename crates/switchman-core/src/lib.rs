@@ -15,6 +15,10 @@
 //! @joestump-agent 12/25/2026 - Added with the Verus proofs. The proofs live
 //!   in `failover` next to the code they prove, not in a separate crate, so
 //!   the binary cannot drift onto an unverified copy.
+// @joestump 12/28/2026 - Added `guards`, the circuit breaker and in-flight
+//   reservation rules (#14), in its own file in the same shape as `failover`.
+pub mod guards;
+
 use vstd::prelude::*;
 
 verus! {
