@@ -111,13 +111,12 @@ jobs:
   # request it stops after the scan, so a PR proves the Dockerfile still
   # builds without publishing anything.
   #
-  # The Dockerfile compiles on the build platform ($BUILDPLATFORM) and only
-  # cross-compiles the musl target, so the arm64 half of the manifest needs no
-  # QEMU. The scan runs over a single-platform load of the amd64 image, the
-  # only kind that loads into the daemon; the publish step builds both
-  # platforms from the same sources.
+  # The image is amd64 only: the deploy target is amd64 and the Dockerfile
+  # has no arm64 musl cross compiler. The scan runs over a single-platform
+  # load of the amd64 image, the only kind that loads into the daemon.
   #
   # @joestump 12/28/2026 - Added with the publish from main.
+  # @joestump 12/28/2026 - Publish amd64 only; the arm64 cross-compile failed.
   image:
     name: image
     runs-on: ubuntu-latest
@@ -170,7 +169,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
