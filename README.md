@@ -92,8 +92,23 @@ docker run --rm -p 8080:8080 switchman:dev
 ```
 
 The image has no shell, so it defines no Docker `HEALTHCHECK`; probe
-`/healthz` over HTTP from your orchestrator. Nothing is pushed to a registry
-yet.
+`/healthz` over HTTP from your orchestrator.
+
+CI builds the image on every pull request, and publishes it from `main` once
+lint, test and the secret scan pass. The image is public, so pulling it needs
+no login:
+
+```sh
+docker run --rm -p 8080:8080 gitea.stump.rocks/stump.wtf/switchman:latest
+```
+
+| Tag | Moves |
+|---|---|
+| `latest` | Every push to `main`. |
+| `sha-<commit>` | Never; the short hash of the commit it was built from. |
+
+Both tags carry `linux/amd64` and `linux/arm64`. Before publishing, CI scans
+the image with Trivy and fails on a fixable CRITICAL or HIGH finding.
 
 ### Logs
 
@@ -152,7 +167,8 @@ make image   # local container image
 
 The core makes no log or metric calls of its own. The shell that will drive it logs and counts, one event per transition of the failover machine.
 
-CI runs the same targets in a pinned `rust:1.96` image, plus a gitleaks scan.
+CI runs the same targets in a pinned `rust:1.96` image, plus a gitleaks scan,
+and builds, scans and (from `main`) publishes the container image.
 The Verus job is advisory until branch protection requires it.
 
 The decision core is verified with [Verus](https://github.com/verus-lang/verus).

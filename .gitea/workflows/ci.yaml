@@ -1,4 +1,4 @@
-# switchman CI: lint + test + secret scan.
+# switchman CI: lint + test + secret scan, plus the container image.
 #
 # Runs the same `make` targets as local development. The Rust jobs run in a
 # pinned official Rust image, which carries cargo and make but no node, so
@@ -8,6 +8,9 @@
 # rustfmt or clippy, so lint installs them. The verify job adds Verus the
 # same way, from its release archive.
 #
+# The image job builds and scans on every pull request, and publishes from
+# main only, after every other job passed.
+#
 # @joestump-agent 12/25/2026 - Added with the scaffold.
 # @joestump-agent 12/25/2026 - Install rustfmt and clippy in the lint job; the
 #   first run failed because rust:1.96 does not carry them.
@@ -16,7 +19,9 @@
 # @joestump-agent 12/25/2026 - Check the Verus archive against the digest GitHub
 #   publishes for the release asset before running anything from it.
 # @joestump-agent 12/25/2026 - Pin a weekly Verus release. The archives of a
-#   rolling release return 404 once the next one ships.
+# rolling release return 404 once the next one ships.
+# @joestump 12/28/2026 - Add the image job: build and scan on every pull
+#   request, publish latest and sha-<commit> from main only.
 name: ci
 
 on:
@@ -101,3 +106,78 @@ jobs:
         uses: docker://ghcr.io/gitleaks/gitleaks:v8.30.1
         with:
           args: detect --redact --verbose --source .
+
+  # Builds, scans and publishes the scratch image of the Dockerfile. On a pull
+  # request it stops after the scan, so a PR proves the Dockerfile still
+  # builds without publishing anything.
+  #
+  # The Dockerfile compiles on the build platform ($BUILDPLATFORM) and only
+  # cross-compiles the musl target, so the arm64 half of the manifest needs no
+  # QEMU. The scan runs over a single-platform load of the amd64 image, the
+  # only kind that loads into the daemon; the publish step builds both
+  # platforms from the same sources.
+  #
+  # @joestump 12/28/2026 - Added with the publish from main.
+  image:
+    name: image
+    runs-on: ubuntu-latest
+    needs: [lint, test, verify, gitleaks]
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: gitea.stump.rocks/stump.wtf/switchman
+      SCAN: gitea.stump.rocks/stump.wtf/switchman:scan-${{ gitea.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Compute image tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=sha-,format=short
+      - name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: ${{ env.SCAN }}
+          cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache
+      - name: Scan
+        # Pinned: the runner never pulls a tag it already holds, so a floating
+        # one would freeze at whatever was pulled first. A fixable CRITICAL or
+        # HIGH finding fails the job.
+        uses: docker://aquasec/trivy:0.76.2
+        with:
+          args: image --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 --format table gitea.stump.rocks/stump.wtf/switchman:scan-${{ gitea.run_id }}
+      # The per-run job token is refused by the container registry, so this
+      # is the organisation's own.
+      - name: Log in to the registry
+        if: gitea.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: gitea.stump.rocks
+          username: joestump-agent
+          password: ${{ secrets.REGISTRY_TOKEN }}
+      - name: Publish
+        if: gitea.event_name == 'push'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache
+          cache-to: type=registry,ref=${{ env.IMAGE }}:buildcache,mode=max
+      # Every job on the host shares one Docker daemon, so a scan image that
+      # is not removed stays there until someone prunes it.
+      - name: Remove the scan image
+        if: always()
+        run: docker image rm "${SCAN}" >/dev/null 2>&1 || true

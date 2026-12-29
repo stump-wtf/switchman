@@ -36,9 +36,10 @@ VERUS_TOOLCHAIN := 1.100.1
 verify:
 	RUSTUP_TOOLCHAIN=$(VERUS_TOOLCHAIN) cargo verus verify --locked -p switchman-core
 
-# Build the container image locally. CI does not push it yet.
+# Build the container image locally. CI publishes its own build from main.
 #
 # @joestump-agent 12/25/2026 - Added with the Dockerfile.
+# @joestump 12/28/2026 - CI now publishes from main; this stays a local build.
 IMAGE ?= switchman:dev
 
 image:
