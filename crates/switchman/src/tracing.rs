@@ -7,6 +7,8 @@
 //!
 //! @joestump 12/28/2026 - Added with the OTLP/JSON exporter and its
 //!   lifecycle. The spans themselves come later; this installs the pipeline.
+//! @joestump-agent 12/28/2026 - The retry comment said the worker sends a
+//!   failed batch again on its next tick. It does not: the batch is dropped.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -125,8 +127,9 @@ fn span_exporter(
         .with_endpoint(url.clone())
         .with_protocol(Protocol::HttpJson)
         .with_timeout(EXPORT_TIMEOUT)
-        // One attempt per batch: the worker retries on its next tick anyway,
-        // and backoff inside a batch would eat the shutdown budget.
+        // One attempt per batch: backoff inside a batch would eat the
+        // shutdown budget. The SDK does not send a failed batch again, so
+        // its spans are lost; the next tick sends the spans that came after.
         .with_retry_policy(opentelemetry_otlp::RetryPolicy::disabled())
         .build()?;
     Ok(ReportingExporter::new(inner, url))
