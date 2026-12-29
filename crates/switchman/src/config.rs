@@ -20,6 +20,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 //   routing, breaker, session, backends, otel.enabled, and the Secret type.
 // @joestump 12/28/2026 - Added otel.span_filter, validated like log.level so
 //   a filter that does not parse fails under --check-config.
+// @joestump 12/29/2026 - Added `listen_is_loopback`, the test the server
+//   runs before listening: without a token only a loopback bind may serve.
 // @review-agent 12/28/2026 - Secret now reads a float too, because figment
 //   hands an environment value with a decimal point to the deserializer as
 //   an f64.
@@ -378,6 +380,29 @@ pub fn load(config_path: Option<&Path>) -> Result<Config, Box<figment::Error>> {
         .extract()
         .map_err(Box::new)
         .and_then(validate)
+}
+
+/// Whether `listen` names a loopback address. The server refuses a tokenless
+/// configuration that binds anything else (SPEC-0001 "Authentication"); the
+/// check lives there and not in `validate`, so `--check-config` still prints
+/// such a configuration. `localhost` counts, since `TcpListener::bind` takes
+/// it; anything that is neither parses as refused.
+// Governing: SPEC-0001 REQ "Authentication"
+pub fn listen_is_loopback(listen: &str) -> bool {
+    let text = listen.trim();
+    if let Ok(address) = text.parse::<std::net::SocketAddr>() {
+        return address.ip().is_loopback();
+    }
+    if let Ok(address) = text.parse::<std::net::IpAddr>() {
+        return address.is_loopback();
+    }
+    // A name with a port, such as `localhost:8080`. An IPv6 literal never
+    // reaches here: it parsed above, with or without its port.
+    let host = text
+        .rsplit_once(':')
+        .filter(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(text, |(host, _)| host);
+    host.eq_ignore_ascii_case("localhost")
 }
 
 /// Rejects settings that parse but cannot be used, so they fail at startup
@@ -1013,6 +1038,29 @@ pub(crate) mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("session.headers"), "{err}");
+    }
+
+    #[test]
+    fn only_a_loopback_bind_counts_as_loopback() {
+        for listen in [
+            "127.0.0.1:8080",
+            "127.9.9.9:0",
+            "[::1]:8080",
+            "::1",
+            "localhost:8080",
+            "LOCALHOST:1",
+        ] {
+            assert!(listen_is_loopback(listen), "{listen}");
+        }
+        for listen in [
+            "0.0.0.0:8080",
+            "[::]:8080",
+            "192.168.1.2:8080",
+            "::",
+            "example.com:80",
+        ] {
+            assert!(!listen_is_loopback(listen), "{listen}");
+        }
     }
 
     #[test]

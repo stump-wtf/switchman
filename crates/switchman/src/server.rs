@@ -1,3 +1,10 @@
+//! The listener's router: the public routes, the adapters' routes behind
+//! the transport's controls, and what every response carries.
+//!
+//! @joestump 12/29/2026 - Takes the adapters' routes from `transport` and
+//!   merges them behind the same request log, and sets the security headers
+//!   on every response (#20).
+
 use std::time::Instant;
 
 use axum::{
@@ -21,8 +28,10 @@ pub struct AppState {
 }
 
 /// Builds the listener's router: health, readiness and, when enabled, the
-/// Prometheus scrape.
-pub fn router(metrics_path: &str, metrics: Option<PrometheusHandle>) -> Router {
+/// Prometheus scrape, which stay public, merged with `adapters`, the routes
+/// the adapters declare behind the transport's controls.
+// Governing: SPEC-0001 REQ "HTTP Endpoint Surface", REQ "Security Headers"
+pub fn router(metrics_path: &str, metrics: Option<PrometheusHandle>, adapters: Router) -> Router {
     let state = AppState { metrics };
     let router = Router::new()
         .route(HEALTH_PATHS[0], get(|| async { "ok\n" }))
@@ -33,8 +42,13 @@ pub fn router(metrics_path: &str, metrics: Option<PrometheusHandle>) -> Router {
         None => router,
     };
     router
-        .layer(middleware::from_fn_with_state(state.clone(), record))
-        .with_state(state)
+        .with_state(state.clone())
+        .merge(adapters)
+        .layer(middleware::from_fn_with_state(state, record))
+        // Outermost, so it also covers what the log middleware could answer.
+        .layer(middleware::from_fn(
+            crate::transport::security_headers_middleware,
+        ))
 }
 
 async fn render_metrics(State(state): State<AppState>) -> Response {
@@ -139,7 +153,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_and_ready_respond() {
-        let router = router("/metrics", None);
+        let router = router("/metrics", None, Router::new());
         for path in ["/healthz", "/readyz"] {
             let response = router
                 .clone()
@@ -160,7 +174,7 @@ mod tests {
 
     #[tokio::test]
     async fn scrape_renders_the_request_just_made() {
-        let router = router("/metrics", Some(handle()));
+        let router = router("/metrics", Some(handle()), Router::new());
         let (status, _) = text(
             router
                 .clone()
@@ -193,7 +207,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_invented_method_gets_no_series_of_its_own() {
-        let router = router("/metrics", Some(handle()));
+        let router = router("/metrics", Some(handle()), Router::new());
         let invented = Request::builder()
             .method("BREW")
             .uri("/healthz")
@@ -218,7 +232,7 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_metrics_are_not_served() {
-        let router = router("/metrics", None);
+        let router = router("/metrics", None, Router::new());
         let (status, _) = text(
             router
                 .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
