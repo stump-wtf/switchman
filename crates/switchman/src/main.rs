@@ -1,6 +1,10 @@
 mod config;
 mod observability;
 mod server;
+// The proxy handler (#23) drives this client; until it lands the module
+// is exercised by its own tests against a real listener.
+#[allow(dead_code)]
+mod upstream;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
