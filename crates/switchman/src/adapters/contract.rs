@@ -5,6 +5,10 @@
 // supplies exchanges that are real for it; the rules are the same for all.
 //
 // @joestump 12/28/2026 - Added for issue #17.
+// @joestump-agent 12/29/2026 - The rewrite rule now expects the model the
+//   request names, not the backend's first, and checks that the message text
+//   is still in the rewritten body: the view holds none, so it could not show
+//   a rewrite that edited it.
 
 use super::{Effect, ProtocolAdapter, Route, SwitchmanError};
 use crate::config::Backend;
@@ -179,14 +183,43 @@ pub fn check(adapter: &dyn ProtocolAdapter, samples: &Samples) -> Vec<Violation>
     // A rewrite changes the model for the backend and nothing else. The
     // token estimate is left out: it is taken from the bytes, and the
     // model's name is one of them.
-    let model = samples
-        .backend
-        .models
-        .first()
-        .map(|m| m.upstream.as_deref().unwrap_or(&m.name));
+    //
+    // The model expected after the rewrite is the backend's name for the
+    // model the request names. A request for a model the backend does not
+    // list, or a protocol without one, keeps what it had.
+    let upstream = |model: Option<&str>| {
+        let listed = samples
+            .backend
+            .models
+            .iter()
+            .find(|m| Some(m.name.as_str()) == model)?;
+        Some(
+            listed
+                .upstream
+                .as_deref()
+                .unwrap_or(&listed.name)
+                .to_string(),
+        )
+    };
+    let holds = |body: &[u8], text: &str| {
+        !text.is_empty() && body.windows(text.len()).any(|w| w == text.as_bytes())
+    };
     for (index, (view, body)) in views.iter().enumerate() {
         match adapter.rewrite(body, &samples.backend) {
             Ok(rewritten) => {
+                // The view holds no content, so it cannot show a rewrite
+                // that edited the messages. The recorded text can.
+                let lost = samples
+                    .content
+                    .iter()
+                    .filter(|text| holds(body, text) && !holds(&rewritten, text))
+                    .count();
+                if lost > 0 {
+                    fail(
+                        REWRITE_IS_FAITHFUL,
+                        format!("the rewritten request {index} lost message text"),
+                    );
+                }
                 let reread = adapter.read_request(&samples.route, &rewritten);
                 match reread {
                     Err(error) => fail(
@@ -198,7 +231,7 @@ pub fn check(adapter: &dyn ProtocolAdapter, samples: &Samples) -> Vec<Violation>
                     ),
                     Ok(request) => {
                         let mut expected = view.clone();
-                        expected.model = model.map(str::to_string);
+                        expected.model = upstream(view.model.as_deref()).or(view.model.clone());
                         let same = request.view.model == expected.model
                             && request.view.stream == expected.stream
                             && request.view.message_count == expected.message_count

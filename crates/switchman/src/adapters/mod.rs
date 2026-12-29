@@ -1,5 +1,3 @@
-//! Protocol adapters
-//!
 // Protocol adapters
 //
 // The line between HTTP and a protocol. Every protocol switchman carries is
