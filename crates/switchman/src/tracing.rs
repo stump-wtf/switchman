@@ -5,7 +5,7 @@
 //! request. Shutdown flushes what is in flight within a fixed bound, so an
 //! unreachable collector cannot hold up `docker stop`.
 //!
-//! @joestump-agent 12/28/2026 - Added with the OTLP/JSON exporter and its
+//! @joestump 12/28/2026 - Added with the OTLP/JSON exporter and its
 //!   lifecycle. The spans themselves come later; this installs the pipeline.
 
 use std::sync::{Arc, Mutex};
@@ -51,13 +51,14 @@ const WARN_INTERVAL: Duration = Duration::from_secs(30);
 /// Governing: ADR-0007, SPEC-0004 REQ "OTLP Export to the Configured Endpoint"
 /// and REQ "Tracing Can Be Disabled Without Affecting Routing".
 pub fn init(otel: &crate::config::Otel) -> Result<Option<SdkTracerProvider>, InitError> {
+    // W3C trace context is the propagator on every path, even with tracing
+    // off or an exporter that fails to build, so an inbound `traceparent`
+    // still joins the caller's trace and an outbound one carries it on.
+    opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
     if !otel.enabled {
         return Ok(None);
     }
     let exporter = span_exporter(&otel.endpoint)?;
-    // W3C trace context is the propagator, so an inbound `traceparent` joins
-    // the caller's trace and an outbound one carries ours to the backend.
-    opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
     Ok(Some(provider(exporter)))
 }
 
@@ -317,6 +318,52 @@ mod tests {
         assert!(provider.is_none(), "no provider when tracing is disabled");
         // Nothing to flush, and shutdown must not block or panic.
         shutdown(provider);
+    }
+
+    /// With tracing off, the global propagator must still be W3C trace
+    /// context: injecting a valid span context yields a `traceparent`.
+    #[test]
+    fn disabled_still_installs_the_w3c_propagator() {
+        use opentelemetry::Context;
+        use opentelemetry::propagation::Injector;
+        use opentelemetry::trace::{
+            SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState,
+        };
+
+        struct MapInjector(std::collections::HashMap<String, String>);
+        impl Injector for MapInjector {
+            fn set(&mut self, key: &str, value: String) {
+                self.0.insert(key.to_string(), value);
+            }
+        }
+
+        let _guard = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        let otel = Otel {
+            enabled: false,
+            endpoint: "http://127.0.0.1:1".to_string(),
+        };
+        assert!(init(&otel).expect("disabled builds").is_none());
+
+        let span_context = SpanContext::new(
+            TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736").expect("trace id"),
+            SpanId::from_hex("00f067aa0ba902b7").expect("span id"),
+            TraceFlags::SAMPLED,
+            true,
+            TraceState::default(),
+        );
+        let mut carrier = MapInjector(std::collections::HashMap::new());
+        let context = Context::new().with_remote_span_context(span_context);
+        opentelemetry::global::get_text_map_propagator(|propagator| {
+            propagator.inject_context(&context, &mut carrier);
+        });
+        let traceparent = carrier
+            .0
+            .get("traceparent")
+            .expect("the W3C propagator injects a traceparent even when tracing is off");
+        assert!(
+            traceparent.contains("4bf92f3577b34da6a3ce929d0e0e4736"),
+            "{traceparent}"
+        );
     }
 
     #[test]

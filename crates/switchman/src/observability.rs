@@ -1,7 +1,7 @@
 //! Logging and metrics: JSON logs on stdout, Prometheus on the main listener,
 //! and the OTLP span layer beside the logs when tracing is on.
 //!
-//! @joestump-agent 12/28/2026 - `init_logging` now installs the OTLP/JSON span
+//! @joestump 12/28/2026 - `init_logging` now installs the OTLP/JSON span
 //!   layer and returns the provider to flush at shutdown.
 
 use std::time::{Duration, Instant};

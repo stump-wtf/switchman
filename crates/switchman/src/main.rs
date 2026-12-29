@@ -1,7 +1,7 @@
 //! The switchman binary: configuration, observability, the listener and the
 //! shutdown sequence.
 //!
-//! @joestump-agent 12/28/2026 - Starts the span exporter with logging and
+//! @joestump 12/28/2026 - Starts the span exporter with logging and
 //!   flushes it before exit, so in-flight traces leave before the process does.
 
 mod config;
