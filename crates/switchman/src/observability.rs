@@ -1,8 +1,19 @@
+//! Logging and metrics: JSON logs on stdout, Prometheus on the main listener,
+//! and the OTLP span layer beside the logs when tracing is on.
+//!
+//! @joestump 12/28/2026 - `init_logging` now installs the OTLP/JSON span
+//!   layer and returns the provider to flush at shutdown.
+
 use std::time::{Duration, Instant};
 
 use metrics::gauge;
 use metrics_exporter_prometheus::{BuildError, PrometheusBuilder, PrometheusHandle};
+use opentelemetry::trace::TracerProvider as _;
+use opentelemetry_sdk::trace::SdkTracerProvider;
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
+
+/// The `service.name` the span pipeline exports under.
+use crate::spans::SERVICE_NAME;
 
 /// How often the exporter's upkeep runs and the process gauges refresh.
 const UPKEEP_INTERVAL: Duration = Duration::from_secs(15);
@@ -13,13 +24,36 @@ const LATENCY_BUCKETS: &[f64] = &[
     0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0,
 ];
 
-/// Installs JSON logging on stdout. One object per line, with the event
-/// fields flattened into it so `jq` reaches them directly. `RUST_LOG`
-/// overrides the configured level, which is handy in a container where the
-/// config file is fixed. Every level goes to stdout.
-pub fn init_logging(configured_level: &str) -> Result<(), tracing_subscriber::util::TryInitError> {
+/// Installs JSON logging on stdout, with the OTLP span layer beside it when
+/// `otel.enabled`. One object per line, with the event fields flattened into
+/// it so `jq` reaches them directly. `RUST_LOG` overrides the configured level,
+/// which is handy in a container where the config file is fixed. Every level
+/// goes to stdout.
+///
+/// Returns the span provider to flush at shutdown, or `None` when tracing is
+/// off or the exporter could not be built. A collector switchman cannot reach
+/// is not a reason to refuse to start: the failure is logged and the router
+/// serves without traces.
+///
+/// Governing: ADR-0007, SPEC-0004 REQ "OTLP Export to the Configured Endpoint".
+pub fn init_logging(
+    configured_level: &str,
+    otel: &crate::config::Otel,
+) -> Result<Option<SdkTracerProvider>, tracing_subscriber::util::TryInitError> {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::try_new(configured_level).expect("validated at load"));
+    let provider = match crate::spans::init(otel) {
+        Ok(provider) => provider,
+        Err(err) => {
+            // Logging is not up yet, so this one line goes to stderr as plain
+            // text: an operator needs to know traces are missing.
+            eprintln!("switchman: {err}; serving without traces");
+            None
+        }
+    };
+    let spans = provider
+        .as_ref()
+        .map(|provider| tracing_opentelemetry::layer().with_tracer(provider.tracer(SERVICE_NAME)));
     tracing_subscriber::registry()
         .with(filter)
         .with(
@@ -28,7 +62,9 @@ pub fn init_logging(configured_level: &str) -> Result<(), tracing_subscriber::ut
                 .flatten_event(true)
                 .with_line_number(true),
         )
-        .try_init()
+        .with(spans)
+        .try_init()?;
+    Ok(provider)
 }
 
 /// Installs the global metrics recorder and returns the handle that renders

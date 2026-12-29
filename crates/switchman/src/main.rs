@@ -1,6 +1,14 @@
+//! The switchman binary: configuration, observability, the listener and the
+//! shutdown sequence.
+//!
+//! @joestump 12/28/2026 - Starts the span exporter with logging and
+//!   flushes it before exit, so in-flight traces leave before the process does.
+
 mod config;
 mod observability;
 mod server;
+#[path = "tracing.rs"]
+mod spans;
 // The proxy handler (#23) drives this client; until it lands the module
 // is exercised by its own tests against a real listener.
 #[allow(dead_code)]
@@ -47,10 +55,13 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    if let Err(err) = observability::init_logging(&config.log.level) {
-        eprintln!("switchman: could not start logging: {err}");
-        return ExitCode::FAILURE;
-    }
+    let spans = match observability::init_logging(&config.log.level, &config.otel) {
+        Ok(spans) => spans,
+        Err(err) => {
+            eprintln!("switchman: could not start logging: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let metrics = if config.metrics.enabled {
         match observability::init_metrics() {
             Ok(metrics) => Some(metrics),
@@ -73,7 +84,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(serve(config, metrics)) {
+    let served = runtime.block_on(serve(config, metrics));
+    // Flush inside the runtime's own drop order: the exporter's worker needs
+    // it alive, and in-flight spans must leave before the process exits.
+    spans::shutdown(spans);
+    match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             tracing::error!(error = %err, "server stopped");
