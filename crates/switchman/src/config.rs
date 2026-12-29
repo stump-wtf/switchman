@@ -135,6 +135,15 @@ impl<'de> Deserialize<'de> for Secret {
 /// What a secret prints as, wherever it is rendered.
 pub const SECRET_PLACEHOLDER: &str = "<set>";
 
+impl Secret {
+    /// The value itself, for the one place it is sent: the upstream client's
+    /// `Authorization` header. Never log or render the result.
+    // Governing: SPEC-0006 REQ "Backends"; SPEC-0005 REQ "Shared HTTP Transport"
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
 /// The token clients present. `SWITCHMAN_AUTH__TOKEN` sets it.
 // Governing: SPEC-0006 REQ "Keys for the HTTP Server"
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
