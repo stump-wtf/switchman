@@ -84,7 +84,11 @@ finishes requests already in flight.
 
 A multi-stage `Dockerfile` builds one static musl binary and puts it in a
 `scratch` image with only the CA bundle, running as an unprivileged user.
-It supports `linux/amd64` only.
+It supports `linux/amd64` only. `make image` builds for that platform on
+any host. On an arm64 machine the build runs under emulation and is slow,
+and the server may not start there: under Docker Desktop's QEMU emulation
+it panics reading the auxiliary vector for the process metrics.
+`--check-config` does run.
 
 ```sh
 make image            # switchman:dev
