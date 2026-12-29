@@ -37,7 +37,6 @@ const HOP_BY_HOP: [HeaderName; 8] = [
 /// Why an upstream request failed. Every variant names the backend, so a
 /// log line or span can say which upstream broke without a URL or key.
 // Governing: ADR-0008, SPEC-0005 REQ "Shared HTTP Transport"
-#[derive(Debug)]
 pub enum UpstreamError {
     /// The connection could not be made.
     ConnectFailed {
@@ -59,6 +58,10 @@ pub enum UpstreamError {
         backend: String,
         source: reqwest::Error,
     },
+    /// The configured `api_key` cannot be sent as a header value. Startup
+    /// validation refuses such a key; this variant keeps a hand-built
+    /// configuration from panicking at request time.
+    InvalidApiKey { backend: String },
 }
 
 impl UpstreamError {
@@ -68,7 +71,8 @@ impl UpstreamError {
             Self::ConnectFailed { backend, .. }
             | Self::ConnectTimedOut { backend, .. }
             | Self::ConnectionBroke { backend, .. }
-            | Self::BodyReadFailed { backend, .. } => backend,
+            | Self::BodyReadFailed { backend, .. }
+            | Self::InvalidApiKey { backend } => backend,
         }
     }
 
@@ -104,6 +108,9 @@ impl fmt::Display for UpstreamError {
             }
             Self::ConnectionBroke { backend, .. } => format!("backend {backend}: connection broke"),
             Self::BodyReadFailed { backend, .. } => format!("backend {backend}: body read failed"),
+            Self::InvalidApiKey { backend } => {
+                format!("backend {backend}: api_key is not a valid header value")
+            }
         };
         // The URL is not rendered: it could carry a query credential, and
         // the backend's name already says where the request went.
@@ -118,7 +125,29 @@ impl std::error::Error for UpstreamError {
             | Self::ConnectTimedOut { source, .. }
             | Self::ConnectionBroke { source, .. }
             | Self::BodyReadFailed { source, .. } => Some(source),
+            Self::InvalidApiKey { .. } => None,
         }
+    }
+}
+
+impl fmt::Debug for UpstreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // reqwest's own Debug renders the request URL, which may carry a
+        // query credential, and its Display can include it too. Only the
+        // variant, the backend name and a static cause are printed.
+        let (variant, cause) = match self {
+            Self::ConnectFailed { .. } => ("ConnectFailed", Some("connect")),
+            Self::ConnectTimedOut { .. } => ("ConnectTimedOut", Some("timeout")),
+            Self::ConnectionBroke { .. } => ("ConnectionBroke", Some("connection")),
+            Self::BodyReadFailed { .. } => ("BodyReadFailed", Some("body")),
+            Self::InvalidApiKey { .. } => ("InvalidApiKey", None),
+        };
+        let mut debug = f.debug_struct(variant);
+        debug.field("backend", &self.backend());
+        if let Some(cause) = cause {
+            debug.field("cause", &cause);
+        }
+        debug.finish()
     }
 }
 
@@ -126,12 +155,22 @@ impl std::error::Error for UpstreamError {
 /// and the body as a stream of chunks. Dropping it closes the upstream
 /// request; local servers keep generating until the connection closes.
 // Governing: ADR-0008, SPEC-0005 REQ "Shared HTTP Transport"
-#[derive(Debug)]
 pub struct UpstreamResponse {
     status: StatusCode,
     headers: HeaderMap,
     backend: String,
     response: reqwest::Response,
+}
+
+impl fmt::Debug for UpstreamResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // reqwest's Debug renders the raw response with unfiltered headers
+        // and the request URL. Only the status and the backend name print.
+        f.debug_struct("UpstreamResponse")
+            .field("status", &self.status)
+            .field("backend", &self.backend)
+            .finish_non_exhaustive()
+    }
 }
 
 impl UpstreamResponse {
@@ -159,6 +198,11 @@ impl UpstreamResponse {
 
 /// The pooled client every adapter shares. Adapters receive it and never
 /// build one of their own.
+///
+/// Two pools exist because reqwest only speaks HTTP/2 over cleartext with
+/// `http2_prior_knowledge`, and there is no config key for that yet: every
+/// `http://` backend gets an HTTP/1.1 pool while `https://` backends get one
+/// that negotiates HTTP/2 by ALPN. One pool is the goal once that key exists.
 // Governing: ADR-0008, SPEC-0005 REQ "Shared HTTP Transport"
 #[derive(Clone)]
 pub struct UpstreamClient {
@@ -202,7 +246,10 @@ impl UpstreamClient {
         } else {
             &self.http1
         };
-        let forwarded = request_headers(backend, headers);
+        let forwarded =
+            request_headers(backend, headers).map_err(|_| UpstreamError::InvalidApiKey {
+                backend: backend.name.clone(),
+            })?;
         let response = http
             .request(method, url)
             .headers(forwarded)
@@ -256,7 +303,7 @@ fn join_url(base: &str, path: &str) -> String {
 /// the hop-by-hop fields, `Host`, `Content-Length`, `Authorization`,
 /// `Cookie` and `Origin`, plus the backend's own credential.
 // Governing: SPEC-0005 REQ "Shared HTTP Transport"
-fn request_headers(backend: &Backend, headers: &HeaderMap) -> HeaderMap {
+fn request_headers(backend: &Backend, headers: &HeaderMap) -> Result<HeaderMap, ()> {
     let named_by_connection = connection_options(headers);
     let mut forwarded = HeaderMap::new();
     for (name, value) in headers {
@@ -279,11 +326,13 @@ fn request_headers(backend: &Backend, headers: &HeaderMap) -> HeaderMap {
         // The one place a Secret's value is read: into the header sent to
         // its own backend. Marked sensitive so it is never rendered.
         let mut value = HeaderValue::from_str(&format!("Bearer {}", key.expose()))
-            .expect("a configured api_key is a valid header value");
+            // Startup validation refuses such a key; a hand-built config
+            // must still fail typed instead of panicking here.
+            .map_err(|_| ())?;
         value.set_sensitive(true);
         forwarded.insert(AUTHORIZATION, value);
     }
-    forwarded
+    Ok(forwarded)
 }
 
 /// The backend's headers as the client receives them: everything except
@@ -735,6 +784,112 @@ mod tests {
         }
         let err = failure.expect("a truncated body fails the read");
         assert!(matches!(err, UpstreamError::BodyReadFailed { .. }), "{err}");
+        assert_eq!(err.backend(), "test-backend");
+    }
+
+    #[test]
+    fn debug_never_renders_the_url_or_its_query_credential() {
+        // The URL carries a query credential; the listener closes without
+        // answering so the send fails and the error holds the reqwest cause.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener binds");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            drop(stream);
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let err = runtime
+            .block_on(client().send(
+                &backend(url),
+                Method::GET,
+                "/v1/models?key=sekret",
+                &HeaderMap::new(),
+                Vec::new(),
+            ))
+            .expect_err("a closed connection fails");
+        let debug = format!("{err:?}");
+        assert!(!debug.contains("sekret"), "{debug}");
+        assert!(!debug.contains("http://"), "{debug}");
+        assert!(debug.contains("test-backend"), "{debug}");
+    }
+
+    #[test]
+    fn response_debug_prints_status_and_backend_only() {
+        let (url, _rx) =
+            serve_once("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Secret-Header: sekrit\r\n\r\nok");
+        let response = post(&client(), &backend(url), HeaderMap::new());
+        let debug = format!("{response:?}");
+        assert!(debug.contains("200"), "{debug}");
+        assert!(debug.contains("test-backend"), "{debug}");
+        assert!(!debug.contains("sekrit"), "{debug}");
+        assert!(!debug.contains("x-secret-header"), "{debug}");
+        assert!(!debug.contains("http://"), "{debug}");
+    }
+
+    #[test]
+    fn an_unsendable_api_key_fails_typed_instead_of_panicking() {
+        let mut target = backend("http://127.0.0.1:1".to_string());
+        target.api_key = Some(
+            Secret::deserialize(
+                serde::de::value::StrDeserializer::<serde::de::value::Error>::new("bad\nkey"),
+            )
+            .expect("secret"),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let err = runtime
+            .block_on(client().send(&target, Method::GET, "/", &HeaderMap::new(), Vec::new()))
+            .expect_err("an invalid header value fails");
+        assert!(matches!(err, UpstreamError::InvalidApiKey { .. }), "{err}");
+        assert_eq!(err.backend(), "test-backend");
+    }
+
+    #[test]
+    fn connect_timeout_to_a_non_routable_address_is_connect_timed_out() {
+        // A non-routable address: the SYN goes unanswered, so the connect
+        // bound must end the attempt. Sandboxes with no route to it fail
+        // fast instead; there only a connect variant can be asserted.
+        let routing = Routing {
+            connect_timeout_seconds: 1,
+            ..Routing::default()
+        };
+        let client = UpstreamClient::new(&routing).expect("client builds");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let start = Instant::now();
+        let err = runtime
+            .block_on(client.send(
+                &backend("http://10.255.255.1:81".to_string()),
+                Method::GET,
+                "/",
+                &HeaderMap::new(),
+                Vec::new(),
+            ))
+            .expect_err("a non-routable address fails");
+        if start.elapsed() >= Duration::from_millis(900) {
+            assert!(
+                matches!(err, UpstreamError::ConnectTimedOut { .. }),
+                "{err}"
+            );
+        } else {
+            // No route to the address in this sandbox: it failed before the
+            // timeout could fire, so only the connect classification holds.
+            eprintln!("no route to 10.255.255.1 here; asserting a connect variant only");
+            assert!(
+                matches!(
+                    err,
+                    UpstreamError::ConnectFailed { .. } | UpstreamError::ConnectTimedOut { .. }
+                ),
+                "{err}"
+            );
+        }
         assert_eq!(err.backend(), "test-backend");
     }
 
