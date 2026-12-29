@@ -8,6 +8,9 @@
 // from its status alone, as SPEC-0005 "Chat Error Statuses" fixes it.
 //
 // @joestump 12/28/2026 - Added for issue #21.
+// @joestump-agent 12/29/2026 - A model written with an escape (`Qwen\/Qwen4`,
+//   as PHP's `json_encode` writes it) was read for routing and then not
+//   rewritten. An explicit `null` for `stream` or `tools` was refused.
 
 use std::borrow::Cow;
 
@@ -182,12 +185,23 @@ struct Fields<'a> {
     #[serde(default)]
     #[serde(borrow)]
     model: Option<Cow<'a, str>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     stream: bool,
     #[serde(default)]
     messages: Vec<Message<'a>>,
-    #[serde(default)]
+    #[serde(default, borrow, deserialize_with = "null_as_default")]
     tools: Vec<Tool<'a>>,
+}
+
+/// Reads an explicit `null` as the field left out. OpenAI documents `stream`
+/// as "boolean or null", and a client that writes every optional field sends
+/// `"tools": null`; a backend accepts both, so switchman must not refuse them.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// The usage object of a response that is not streamed.
@@ -330,10 +344,12 @@ impl ProtocolAdapter for Chat {
                 "the body is not a chat completion request",
             ),
         })?;
+        // Owned, not `&str`: a borrowed string refuses any escape, and
+        // `read_request` reads `"Qwen\/Qwen4"` as the model `Qwen/Qwen4`.
         let model = top
             .get("model")
-            .and_then(|raw| serde_json::from_str::<&str>(raw.get()).ok());
-        let replacement = model.and_then(|model| {
+            .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok());
+        let replacement = model.as_deref().and_then(|model| {
             backend
                 .models
                 .iter()
@@ -463,6 +479,60 @@ mod tests {
         assert_eq!(view.estimated_prompt_tokens, 71);
         assert!(request.safe_to_repeat);
         assert_eq!(request.content, FULL.as_bytes());
+    }
+
+    #[test]
+    fn an_explicit_null_reads_as_the_field_left_out() {
+        // body, who sends it
+        let cases = [
+            (
+                r#"{"model":"qwen","stream":null,"messages":[]}"#,
+                "OpenAI documents stream as boolean or null",
+            ),
+            (
+                r#"{"model":"qwen","tools":null,"messages":[]}"#,
+                "a client that writes every optional field",
+            ),
+        ];
+        for (body, who) in cases {
+            let view = read(body)
+                .unwrap_or_else(|err| panic!("{who}: refused as {}", err.code))
+                .view;
+            assert!(!view.stream, "{who}");
+            assert_eq!(view.tool_count, 0, "{who}");
+        }
+        // A null where the request needs a value is still not a chat request.
+        let err = read(r#"{"model":"qwen","messages":null}"#).unwrap_err();
+        assert_eq!((err.status, err.code.as_str()), (400, MALFORMED_BODY));
+    }
+
+    /// A client may escape any character of a string, and PHP's `json_encode`
+    /// writes `/` as `\/`. The model routing read is the model rewritten.
+    #[test]
+    fn a_model_written_with_an_escape_is_rewritten_like_any_other() {
+        let slashed = Backend {
+            models: vec![Model {
+                name: "org/qwen".to_string(),
+                upstream: Some("qwen4-35b".to_string()),
+                context_length: None,
+            }],
+            ..backend()
+        };
+        // body, backend, the model routing reads
+        let cases = [
+            (r#"{"model":"qw\u0065n","seed":1e-2}"#, backend(), "qwen"),
+            (r#"{"model":"org\/qwen","seed":1e-2}"#, slashed, "org/qwen"),
+        ];
+        for (body, backend, model) in cases {
+            let view = read(body).unwrap().view;
+            assert_eq!(view.model.as_deref(), Some(model), "{body}");
+            let sent = Chat.rewrite(body.as_bytes(), &backend).unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&sent),
+                r#"{"model":"qwen4-35b","seed":1e-2}"#,
+                "{body}"
+            );
+        }
     }
 
     #[test]
