@@ -15,6 +15,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.9"
 axum = "0.8"
+# The shared upstream transport (SPEC-0005). 0.13 is the major the protocol
+# SDKs accept, so one client can be handed to every adapter. Decompression
+# features stay off: chunks pass through as received.
+reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls", "stream"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }

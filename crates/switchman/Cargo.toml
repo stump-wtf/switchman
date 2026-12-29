@@ -19,6 +19,7 @@ metrics.workspace = true
 opentelemetry-otlp.workspace = true
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 tokio.workspace = true
 toml.workspace = true

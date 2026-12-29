@@ -84,7 +84,11 @@ finishes requests already in flight.
 
 A multi-stage `Dockerfile` builds one static musl binary and puts it in a
 `scratch` image with only the CA bundle, running as an unprivileged user.
-It supports `linux/amd64` and `linux/arm64`.
+It supports `linux/amd64` only. `make image` builds for that platform on
+any host. On an arm64 machine the build runs under emulation and is slow,
+and the server may not start there: under Docker Desktop's QEMU emulation
+it panics reading the auxiliary vector for the process metrics.
+`--check-config` does run.
 
 ```sh
 make image            # switchman:dev
@@ -107,7 +111,7 @@ docker run --rm -p 8080:8080 gitea.stump.rocks/stump.wtf/switchman:latest
 | `latest` | Every push to `main`. |
 | `sha-<commit>` | Never; the short hash of the commit it was built from. |
 
-Both tags carry `linux/amd64` and `linux/arm64`. Before publishing, CI scans
+Both tags are `linux/amd64` only, matching the deploy target. Before publishing, CI scans
 the image with Trivy and fails on a fixable CRITICAL or HIGH finding.
 
 ### Logs

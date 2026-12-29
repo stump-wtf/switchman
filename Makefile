@@ -38,9 +38,16 @@ verify:
 
 # Build the container image locally. CI publishes its own build from main.
 #
+# The image is amd64 only, so the build names that platform. On an arm64
+# host the builder stage would otherwise be arm64, with no C compiler for
+# the amd64 musl target; naming the platform runs the build under emulation
+# there, and changes nothing on amd64.
+#
 # @joestump-agent 12/25/2026 - Added with the Dockerfile.
 # @joestump 12/28/2026 - CI now publishes from main; this stays a local build.
+# @joestump-agent 12/28/2026 - Build for linux/amd64 on every host. On an
+#   arm64 Mac the plain build failed looking for x86_64-linux-musl-gcc.
 IMAGE ?= switchman:dev
 
 image:
-	docker build -t $(IMAGE) .
+	docker build --platform linux/amd64 -t $(IMAGE) .

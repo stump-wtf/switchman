@@ -946,6 +946,11 @@ pub mod failover {
 
 } // verus!
 
+/// Request view, eligibility and the built-in routers (ADR-0005).
+///
+/// @joestump 12/28/2026 - Added.
+pub mod routing;
+
 #[cfg(test)]
 mod tests {
     use super::failover::{BackendId, Event, FailoverState, Outcome};
