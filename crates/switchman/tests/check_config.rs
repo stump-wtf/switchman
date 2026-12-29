@@ -4,6 +4,8 @@
 //!   specified but only checked by hand.
 //! @joestump 12/28/2026 - Added the secret masking and backend fault
 //!   scenarios.
+//! @joestump 12/29/2026 - A non-loopback bind without a token still prints:
+//!   the rule belongs to the server, not to configuration (#20).
 use std::process::{Command, Output};
 
 /// Runs `switchman` with no inherited `SWITCHMAN_*` variables.
@@ -21,6 +23,27 @@ fn valid_configuration_prints_toml_and_exits_zero() {
     assert!(stdout.contains("listen = \"0.0.0.0:9000\""), "{stdout}");
     assert!(stdout.contains("[otel]"), "{stdout}");
     assert!(out.stderr.is_empty());
+}
+
+/// The loopback rule is the server's (SPEC-0001 "Authentication"), so
+/// `--check-config` prints a configuration the server would refuse to serve.
+#[test]
+fn a_lan_bind_without_a_token_still_prints_under_check_config() {
+    let out = switchman(
+        &["--check-config"],
+        &[
+            ("SWITCHMAN_LISTEN", "0.0.0.0:9000"),
+            ("SWITCHMAN_AUTH__TOKEN", ""),
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("listen = \"0.0.0.0:9000\""), "{stdout}");
+    assert!(stdout.contains("[auth]"), "{stdout}");
 }
 
 #[test]
