@@ -1,7 +1,7 @@
 ---
 status: draft
 date: 2026-12-25
-implements: [ADR-0008, ADR-0010]
+implements: [ADR-0008]
 requires: [SPEC-0001]
 ---
 
@@ -9,15 +9,14 @@ requires: [SPEC-0001]
 
 ## Graph Edges
 
-- **Implements:** [ADR-0008](../../../adrs/ADR-0008-speak-the-internals-of-chat-mcp-and-a2a.md) — pluggable protocol adapters over one HTTP transport
-- **Implements:** [ADR-0010](../../../adrs/ADR-0010-agentgateway-behind-switchman-before-takeover.md) — put agentgateway behind switchman for A2A before taking it over
+- **Implements:** [ADR-0008](../../../adrs/ADR-0008-speak-the-internals-of-chat.md) — pluggable protocol adapters over one HTTP transport
 - **Requires:** [SPEC-0001](../request-routing/spec.md) — request-routing, which consumes the parsed request view and capability constraints
 
 ## Overview
 
-switchman inspects and manages protocols through a pluggable framework ([ADR-0008](../../../adrs/ADR-0008-speak-the-internals-of-chat-mcp-and-a2a.md)). Every protocol is an **adapter** behind one interface, and every adapter runs over one shared HTTP transport, HTTP/1.1 or HTTP/2. The first three adapters all carry client traffic and are built in this order: OpenAI-compatible `/v1/chat/completions`, A2A, MCP.
+switchman inspects and manages protocols through a pluggable framework ([ADR-0008](../../../adrs/ADR-0008-speak-the-internals-of-chat.md)). Every protocol is an **adapter** behind one interface, and every adapter runs over one shared HTTP transport, HTTP/1.1 or HTTP/2. The first adapter carries client traffic: OpenAI-compatible `/v1/chat/completions`.
 
-An adapter turns its protocol into neutral terms. Requests become the content-free request view that policy and routing consume ([SPEC-0001](../request-routing/spec.md)). Responses become effects that say when an attempt commits, fails or ends ([ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-commit.md)). A backend's MCP tool listing becomes a capability constraint on MCP tool calls, not a mere label, and an A2A task stays with the agent that created it.
+An adapter turns its protocol into neutral terms. Requests become the content-free request view that policy and routing consume ([SPEC-0001](../request-routing/spec.md)). Responses become effects that say when an attempt commits, fails or ends ([ADR-0002](../../../adrs/ADR-0002-fail-over-only-before-commit.md)).
 
 ## Requirements
 
@@ -25,7 +24,7 @@ An adapter turns its protocol into neutral terms. Requests become the content-fr
 
 switchman MUST reach every protocol through one adapter interface. An adapter is compiled in, registered in the binary by name, and implements one or both halves:
 
-- **Traffic**: declares the routes it serves (method and path), reads a request into the request view and the content for classifiers, says whether the request is safe to repeat and which task it belongs to, reads each frame of a streamed response and the body of any other, changes a field for a backend, and writes an error in the protocol's own format.
+- **Traffic**: declares the routes it serves (method and path), reads a request into the request view and the content for classifiers, says whether the request is safe to repeat, reads each frame of a streamed response and the body of any other, changes a field for a backend, and writes an error in the protocol's own format.
 - **Management**: discovers what a backend can do, as capability constraints, and refreshes it. Discovery belongs to the backend and not to a request, so a client that disconnects MUST NOT cancel it.
 
 The following rules apply to every adapter:
@@ -63,12 +62,12 @@ The shell MUST own HTTP once for all adapters: the listener, the bearer token, t
 - The listener MUST accept HTTP/1.1 and HTTP/2 on the same port, with the same behaviour.
 - Without TLS there is no version negotiation. A client uses HTTP/2 only if it starts with it ("prior knowledge"), and switchman MUST use HTTP/1.1 to an `http://` backend unless that backend is configured for HTTP/2.
 - A reset HTTP/2 stream is a client disconnect for that request alone. Other requests on the same connection MUST continue.
-- To the backend, the shell MUST forward the client's headers except the hop-by-hop ones, `Host`, `Content-Length`, `Authorization`, `Cookie` and `Origin`. The bearer token that a client presents to switchman is therefore not forwarded. A backend's own credentials come from its configuration, the `api_key` of [SPEC-0006](../configuration/spec.md). The one exception is a backend with `forward_authorization`, below, under "A2A Through a Gateway".
+- To the backend, the shell MUST forward the client's headers except the hop-by-hop ones, `Host`, `Content-Length`, `Authorization`, `Cookie` and `Origin`. The bearer token that a client presents to switchman is therefore not forwarded. A backend's own credentials come from its configuration, the `api_key` of [SPEC-0006](../configuration/spec.md).
 - To the client, the shell MUST forward the backend's headers except the hop-by-hop ones, `Set-Cookie` and every `Access-Control-*` field. Some local servers answer with `Access-Control-Allow-Origin: *`, which would undo the `Origin` rule.
 - A header is hop-by-hop when it is `Connection`, when `Connection` names it as a connection option, or when it is one of `Proxy-Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`, `Transfer-Encoding` and `Upgrade` ([RFC 9110, Section 7.6.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.1) and the hop-by-hop list of [RFC 7230, Section 6.1](https://www.rfc-editor.org/rfc/rfc7230.html#section-6.1)).
-- A request with an `Origin` header MUST be rejected with `403` unless that origin is allowed. None is allowed by default. Otherwise any web page the user opens could start agents and tools through a loopback proxy that has no token.
+- A request with an `Origin` header MUST be rejected with `403` unless that origin is allowed. None is allowed by default. Otherwise any web page the user opens could send requests to the backends through a loopback proxy that has no token.
 - A body in which a key that switchman reads appears twice MUST be rejected with `400`. Policy could otherwise judge one value while the backend uses the other.
-- Transports other than HTTP, such as MCP's stdio transport and WebSocket, are out of scope.
+- Transports other than HTTP are out of scope.
 
 #### Scenario: Controls apply to a new adapter
 
@@ -82,12 +81,12 @@ The shell MUST own HTTP once for all adapters: the listener, the bearer token, t
 
 #### Scenario: Web page calls a local tool
 
-- **WHEN** no token is configured and a page from `https://example.com` posts a tool call to `http://127.0.0.1:8080/mcp/home`
+- **WHEN** no token is configured and a page from `https://example.com` posts a chat request to `http://127.0.0.1:8080/v1/chat/completions`
 - **THEN** the request is rejected with `403` and no backend is contacted
 
 #### Scenario: Tool name sent twice
 
-- **WHEN** a tool call contains `"name": "get_weather"` and `"name": "delete_all"` in the same object
+- **WHEN** one object of a chat request's `tools` array contains `"name": "get_weather"` and `"name": "delete_all"`
 - **THEN** the request is rejected with `400` before policy runs
 
 #### Scenario: One of two HTTP/2 streams is cancelled
@@ -112,17 +111,17 @@ The shell MUST own HTTP once for all adapters: the listener, the bearer token, t
 
 ### Requirement: Response Effects
 
-An adapter MUST return exactly one effect for each frame of a streamed response, and one for the body of an error response that is not streamed. With it come the token usage and the task and context IDs, if there are any:
+An adapter MUST return exactly one effect for each frame of a streamed response, and one for the body of an error response that is not streamed. With it comes the token usage, when there is any:
 
 | Effect | Meaning |
 |--------|---------|
 | commit | The first content for the client has arrived. Later commits change nothing |
-| answer | The backend ended the response with an error of its own, such as a JSON-RPC error that rejects the request |
+| answer | The backend ended the response with an error of its own, such as a `400` carrying the backend's OpenAI-style error body |
 | fail | The backend failed |
 | end | The response is complete |
 | neutral | None of these |
 
-Reading a frame or a body MUST be a pure function of the bytes and the HTTP status. The body of an error response MUST be read up to a size limit before the adapter is asked; one that is longer is a failure. From the body of a successful response that is not streamed the adapter only reads the usage and the IDs, because the first byte already commits.
+Reading a frame or a body MUST be a pure function of the bytes and the HTTP status. The body of an error response MUST be read up to a size limit before the adapter is asked; one that is longer is a failure. From the body of a successful response that is not streamed the adapter only reads the usage, because the first byte already commits.
 
 #### Scenario: Neutral frames before content
 
@@ -168,7 +167,7 @@ The state machine MUST act on events only, never on a frame, a body or a protoco
 
 #### Scenario: Error answer in a response that is not streamed
 
-- **WHEN** a client calls `GetTask`, and the agent answers with status `400` and a JSON-RPC error
+- **WHEN** a client sends a chat request without `stream`, and the backend answers with status `400` and its OpenAI-style error body
 - **THEN** the adapter returns answer, the shell reports `Commit` and then `Completed`, and the error reaches the client unchanged
 
 #### Scenario: Request that is not safe to repeat
@@ -257,136 +256,6 @@ When a backend reports token usage (a `usage` chunk in a streaming response, or 
 - **WHEN** a backend streams content and closes without a usage chunk
 - **THEN** no exact usage is recorded, and the request view's estimate remains the only token figure
 
-### Requirement: MCP Tool Listing as Capability Constraint
-
-The MCP adapter MUST list a backend's tools over Streamable HTTP using `rmcp` in the client role (`rmcp` implements MCP revision `2026-07-28` and is compatible with `2025-11-25`), and MUST expose the resulting tool names as a capability constraint that routing consumes: a backend known to lack the tool that a `tools/call` names is not eligible, whichever router is configured ([SPEC-0001](../request-routing/spec.md)). The constraint MUST apply to MCP tool calls only. The `tools` of a chat request are functions that the client runs, so they MUST NOT be compared with a listing. The tool listing MUST be fetched with a bounded timeout and cached per backend; a failed listing MUST NOT take the backend out of rotation by itself, but MUST be recorded so routing can account for it.
-
-#### Scenario: Backend lists tools
-
-- **WHEN** switchman connects to an MCP-capable backend and lists its tools
-- **THEN** the backend's capability constraint contains the listed tool names, and a later call to one of those tools can route to the backend
-
-#### Scenario: Listing fails
-
-- **WHEN** the tool listing for a backend fails within its timeout
-- **THEN** the failure is recorded, the backend stays eligible, and routing sees that its tool constraint is unknown rather than empty
-
-#### Scenario: Chat request that defines tools
-
-- **WHEN** a chat request defines the tool `bash` and no tool listing contains it
-- **THEN** the chat backends stay eligible, and policy still sees `bash` in the request view
-
-### Requirement: A2A Traffic
-
-The A2A adapter MUST serve each configured agent under `/a2a/{agent}`. `{agent}` is a name the operator gives to one or more backends. Backends with the same agent name are interchangeable: a new message can go to any of them, and they are failover candidates for each other. The adapter uses the `a2a-lf` core types (0.4.x; the client crate `a2a-client-lf` is on 0.3.x and depends on the same `a2a-lf` 0.4.x types).
-
-- `POST /a2a/{agent}` carries the JSON-RPC binding. The HTTP+JSON and gRPC bindings are not supported yet, and a backend that offers no JSON-RPC interface MUST be reported as a configuration error.
-- `GET /a2a/{agent}/.well-known/agent-card.json` returns the card of one of the agent's backends with these changes: `supportedInterfaces` lists only switchman's own endpoint, `securitySchemes` and `securityRequirements` describe switchman's bearer token, and `signatures` is removed because it no longer matches. A backend with `forward_authorization` is the exception: its card passes through unchanged, under "A2A Through a Gateway".
-- `SendMessage`, `SendStreamingMessage` and `CreateTaskPushNotificationConfig` are not safe to repeat and commit on sending ([SPEC-0001](../request-routing/spec.md)). All other methods are safe to repeat.
-- A JSON-RPC error with an HTTP status below 500 is the agent's answer. It commits and reaches the client unchanged.
-- The text parts of a message are the content for classifiers.
-- A client that disconnects ends the stream, not the task. Push notifications go from the agent straight to the client's webhook and do not pass through switchman.
-
-An A2A message does not name a skill. The client picks an agent by the skills in its card, so skills MUST NOT decide whether a backend is eligible.
-
-#### Scenario: New message, first agent down
-
-- **WHEN** backends `a` and `b` both serve agent `research`, `a` refuses connections and a client sends a new message to `/a2a/research`
-- **THEN** `b` receives the message
-
-#### Scenario: Agent fails after it received the message
-
-- **WHEN** `a` accepted the message and then closes the connection without an answer
-- **THEN** the client receives a JSON-RPC error and `b` is not contacted
-
-#### Scenario: Agent card
-
-- **WHEN** a client fetches the card of `research`
-- **THEN** it lists the backend's skills, and its only interface points at switchman
-
-### Requirement: Task Ownership
-
-An A2A task or context exists only on the backend that created it. The adapter MUST report the task and context IDs it reads in requests and responses, and the shell MUST remember for each agent which backend they belong to.
-
-- When the owner is known, it is the only eligible backend. When it is unavailable the request fails, and MUST NOT go to another backend.
-- When a task ID is not known, the request goes to the agent's backend if there is only one. Otherwise the client receives `TaskNotFoundError`.
-- When only a context ID is given and it is not known, the message is routed like a new one.
-- `ListTasks` without a known context MUST fail with `UnsupportedOperationError` when the agent has several backends.
-
-The table is held in memory, limited in size and age, and never written to disk. A restart forgets it.
-
-#### Scenario: Follow-up message
-
-- **WHEN** `b` created task `t1` and a client sends another message for `t1`
-- **THEN** only `b` is a candidate, whatever the router prefers
-
-#### Scenario: Restart with two backends
-
-- **WHEN** switchman restarts and a client asks for task `t1` of an agent with two backends
-- **THEN** the client receives `TaskNotFoundError` and no backend is contacted
-
-#### Scenario: Restart with one backend
-
-- **WHEN** switchman restarts and the agent has one backend
-- **THEN** the request is forwarded and answered as before
-
-### Requirement: A2A Through a Gateway
-
-An A2A backend MAY be a gateway that already authenticates callers and routes to the agent, as agentgateway does for kagent ([ADR-0010](../../../adrs/ADR-0010-agentgateway-behind-switchman-before-takeover.md)). Such a backend is the agent's only candidate, so the requirements "A2A Traffic" and "Task Ownership" apply and nothing fails over, with the agent card the one exception: it keeps the gateway's own shape, as the bullet below states. switchman MUST NOT verify the caller's token itself, and MUST NOT take over the gateway's access rules; a later ADR decides when it does.
-
-- The backend sets `forward_authorization = true` ([SPEC-0006](../configuration/spec.md)). The shell MUST forward the client's `Authorization` header to it unchanged, in place of the `api_key` rule of "Shared HTTP Transport".
-- On a route whose backend forwards authorization, switchman MUST NOT check `auth.token`. The gateway refuses a caller it does not accept. The `Origin` rule and every other inbound control still apply.
-- The shell MUST add `traceparent` to every attempt, so the agent's own spans join the request's trace when the gateway passes it on.
-- `GET /a2a/{agent}/.well-known/agent-card.json` MUST be passed through unchanged, `supportedInterfaces`, `securitySchemes` and `signatures` included. The card names the gateway, so a client that follows it bypasses switchman; that is accepted.
-- `api_key` and `forward_authorization` MUST NOT both be set on one backend. Startup MUST fail, naming the backend.
-- A request to such a backend that carries no `Authorization` header MUST still be forwarded; the gateway's own `401` is the answer.
-
-#### Scenario: Token reaches the gateway
-
-- **WHEN** `research` forwards authorization and a client sends `POST /a2a/research` with an `Authorization` header and no switchman token
-- **THEN** the gateway receives the request with the same `Authorization` header and a `traceparent` header, and no `x-session-id` value appears in any span
-
-#### Scenario: Token stays with switchman elsewhere
-
-- **WHEN** the same client sends the same header to a chat backend
-- **THEN** the backend receives no `Authorization`
-
-#### Scenario: Both credentials configured
-
-- **WHEN** a backend sets `api_key` and `forward_authorization = true`
-- **THEN** startup fails with an error that names the backend
-
-#### Scenario: Gateway refuses the caller
-
-- **WHEN** the gateway answers `401`
-- **THEN** the client receives that response unchanged, and the attempt span records `error.type`
-
-### Requirement: MCP Traffic
-
-The MCP adapter MUST serve each configured MCP server under `POST /mcp/{server}`. `{server}` is a name the operator gives to one or more interchangeable backends. Requests are forwarded as received: tools are not renamed and the listings of different servers are not merged.
-
-- The adapter carries MCP revision `2026-07-28`, which has no sessions. A request for another revision MUST be rejected with `UnsupportedProtocolVersionError`.
-- The method and tool name MUST be read from the body. A request whose `Mcp-Method` or `Mcp-Name` header says something else MUST be rejected with `HeaderMismatch` before policy runs.
-- A backend whose tool listing is known to lack the called tool is not eligible.
-- `tools/call` is not safe to repeat and commits on sending, unless the backends' listing marks the tool with `readOnlyHint: true`. All other methods are safe to repeat.
-- A JSON-RPC error with an HTTP status below 500, or a tool result with `isError`, is the server's answer. It commits and reaches the client unchanged.
-- Tool arguments MUST NOT appear in the request view and are not given to classifiers.
-
-#### Scenario: Tool call
-
-- **WHEN** backends `a` and `b` both serve `home`, only `b` lists the tool `lights_off`, and a client calls it at `/mcp/home`
-- **THEN** `b` receives the call and `a` is recorded as `missing_tool`
-
-#### Scenario: Read-only tool fails over
-
-- **WHEN** a tool is marked `readOnlyHint: true` and the first backend closes the connection before it answers
-- **THEN** the call is sent to the next backend
-
-#### Scenario: Header and body disagree
-
-- **WHEN** a request has the header `Mcp-Name: get_weather` and calls `delete_all` in its body
-- **THEN** it is rejected with `HeaderMismatch` and no backend is contacted
-
 ### Requirement: Request Body Size Limit
 
 Every endpoint that accepts a request body MUST enforce a configured size limit. A body larger than the limit MUST be rejected with HTTP 413 before the body is parsed, and the rejection MUST NOT consume an upstream attempt. The limit is the `limits.request_body_bytes` setting of [SPEC-0006](../configuration/spec.md); see the Security Requirements section below.
@@ -428,7 +297,7 @@ Fields in a request body that switchman does not recognise MUST reach the backen
 All error-producing operations MUST follow structured error handling:
 
 - Errors MUST be wrapped with contextual information at each layer boundary (for example "failed to parse SSE frame: invalid JSON: expected value at line 1 column 5")
-- Sentinel errors MUST be defined for domain-specific failure modes that callers need to distinguish programmatically (oversized body, malformed frame, listing timeout)
+- Sentinel errors MUST be defined for domain-specific failure modes that callers need to distinguish programmatically (oversized body, malformed frame)
 - Silent error swallowing MUST NOT occur: every error MUST be either returned to the caller, logged with sufficient context, or explicitly handled with a documented reason for suppression
 - Structured logging MUST be used for error reporting (key-value pairs, not string interpolation)
 
@@ -441,15 +310,10 @@ All error-producing operations MUST follow structured error handling:
 
 All concurrent operations MUST follow safe concurrency patterns:
 
-- Context propagation MUST be used for cancellation and timeout signaling across all concurrent boundaries (parent tasks, worker pools, background jobs), including the MCP tool-listing timeout
-- Worker lifecycle MUST be explicitly managed: background listing and cache-refresh tasks MUST have clean startup and graceful shutdown sequences
-- Race safety MUST be ensured: shared mutable state (per-backend capability caches) MUST be protected by appropriate synchronization primitives or eliminated via message passing
+- Context propagation MUST be used for cancellation and timeout signaling across all concurrent boundaries (parent tasks, worker pools, background jobs)
+- Worker lifecycle MUST be explicitly managed: background tasks MUST have clean startup and graceful shutdown sequences
+- Race safety MUST be ensured: shared mutable state MUST be protected by appropriate synchronization primitives or eliminated via message passing
 - Rules for changing shared state MUST be pure functions, tested directly; the project runs no race detector, so concurrency tests MUST cover cancellation explicitly (as in [SPEC-0001](../request-routing/spec.md))
-
-#### Scenario: Cancellation during listing
-
-- **WHEN** switchman shuts down while a backend's tool listing is in flight
-- **THEN** the listing task observes cancellation through context propagation and stops without leaking the connection
 
 ## Security Requirements
 
@@ -461,14 +325,11 @@ switchman is a loopback-or-LAN homelab proxy: it listens on `127.0.0.1:8080` by 
 |--------|------|------|-------------|
 | POST | /v1/chat/completions | Required | Chat completions proxy. Auth is required whenever a token is configured; without a token the proxy only starts on a loopback address, where the endpoint is open |
 | GET | /v1/models | Required | The models the configuration serves. Answered from configuration, so no backend is contacted; same rule for the token |
-| POST | /a2a/{agent} | Required | A2A messages and task requests, same rule for the token |
-| GET | /a2a/{agent}/.well-known/agent-card.json | Required | The agent's card, same rule for the token |
-| POST | /mcp/{server} | Required | MCP requests, same rule for the token |
 | GET | /healthz | Public | Health check: required for load balancer and uptime probes, which cannot hold tokens; exposes only liveness, no configuration or content |
 
 ### Authentication
 
-The token is the `auth.token` setting of [SPEC-0006](../configuration/spec.md). When it is configured, every request to a route that an adapter declares MUST present it (for example `Authorization: Bearer <token>`); a missing or wrong token MUST be rejected before routing. The exception is a route whose backend forwards authorization ("A2A Through a Gateway"): there the gateway authenticates the caller and switchman checks no token. When no token is configured, the proxy MUST refuse to start on a non-loopback address, so the open endpoint is reachable from the host alone. The authenticated identity, when one is established, feeds the request view (`switchman.auth.identity`).
+The token is the `auth.token` setting of [SPEC-0006](../configuration/spec.md). When it is configured, every request to a route that an adapter declares MUST present it (for example `Authorization: Bearer <token>`); a missing or wrong token MUST be rejected before routing. When no token is configured, the proxy MUST refuse to start on a non-loopback address, so the open endpoint is reachable from the host alone. The authenticated identity, when one is established, feeds the request view (`switchman.auth.identity`).
 
 ### Rate Limiting
 
@@ -489,7 +350,7 @@ All endpoints that accept request bodies MUST enforce size limits. Default limit
 
 ### CSRF Protection
 
-All routes use token auth in a header, not cookies, so a cross-site form post cannot attach credentials. That does not protect a proxy without a token: a page in the user's browser can still send a request to a loopback address. The `Origin` rule of the shared transport closes this for every adapter, which matters most for A2A and MCP because their requests can start agents and tools.
+All routes use token auth in a header, not cookies, so a cross-site form post cannot attach credentials. That does not protect a proxy without a token: a page in the user's browser can still send a request to a loopback address. The `Origin` rule of the shared transport closes this for every adapter.
 
 ### Redirect Validation
 
@@ -498,5 +359,3 @@ switchman performs no HTTP redirects with user-supplied URLs in this capability:
 ## Implementation Notes
 
 - The `/v1/chat` types are hand-written with `serde`; there is no alternative worth adopting beyond the official SDKs.
-- MCP client support uses `rmcp` (https://crates.io/crates/rmcp, https://modelcontextprotocol.io).
-- A2A support uses `a2a-lf` and `a2a-client-lf` from the official `a2aproject/a2a-rs` repository (https://crates.io/crates/a2a-lf, https://a2a-protocol.org).
