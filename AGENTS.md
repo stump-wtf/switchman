@@ -160,6 +160,12 @@ the config path.
 
 - Logs: `tracing` with `tracing-subscriber`'s JSON layer, flattened fields, to
   stdout. `RUST_LOG` overrides `log.level` and is not a config setting.
+- Spans: the OpenTelemetry layer is filtered on its own by `otel.span_filter`
+  (`RUST_LOG` syntax, default `switchman=info`), validated in
+  `config::validate`. Never add a global filter to the registry in
+  `observability::stack`: it would let the log level switch the export off.
+- No log line prints a URL as configured: a URL may carry a credential, so
+  log scheme and host (`spans::endpoint_for_log`).
 - Metrics: the `metrics` facade with `metrics-exporter-prometheus`, rendered by
   `GET /metrics` on the main listener. All application metrics are named
   `switchman.*` (dots become underscores on scrape). Record with the macros

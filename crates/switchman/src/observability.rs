@@ -3,6 +3,9 @@
 //!
 //! @joestump 12/28/2026 - `init_logging` now installs the OTLP/JSON span
 //!   layer and returns the provider to flush at shutdown.
+//! @joestump 12/28/2026 - The log filter is no longer global to the stack:
+//!   each layer takes its own, so raising the log level leaves the span
+//!   export alone. `otel.span_filter` decides which spans are exported.
 
 use std::time::{Duration, Instant};
 
@@ -10,7 +13,7 @@ use metrics::gauge;
 use metrics_exporter_prometheus::{BuildError, PrometheusBuilder, PrometheusHandle};
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_sdk::trace::SdkTracerProvider;
-use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{EnvFilter, Layer as _, layer::SubscriberExt, util::SubscriberInitExt};
 
 /// The `service.name` the span pipeline exports under.
 use crate::spans::SERVICE_NAME;
@@ -24,24 +27,64 @@ const LATENCY_BUCKETS: &[f64] = &[
     0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0,
 ];
 
+/// The subscriber `init_logging` installs, built from its parts so a test can
+/// drive it with an exporter it can read. Each layer carries its own filter:
+/// the log layer keeps the log directives and the span layer keeps
+/// `otel.span_filter`, so neither setting decides for the other.
+///
+/// Governing: ADR-0007, SPEC-0004 REQ "One Request Span Per Inbound Request"
+/// and REQ "OTLP Export to the Configured Endpoint".
+pub(crate) fn stack<S>(
+    log_filter: EnvFilter,
+    span_filter: &str,
+    spans: Option<S>,
+) -> impl tracing::Subscriber + Send + Sync
+where
+    S: tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync + 'static,
+{
+    let span_filter =
+        EnvFilter::try_new(span_filter).expect("otel.span_filter is validated at load");
+    // The span layer goes on first, under the log layer, since a layer
+    // filtered on its own is tied to the subscriber it is stacked on.
+    tracing_subscriber::registry()
+        .with(spans.map(|layer| layer.with_filter(span_filter)))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .json()
+                .flatten_event(true)
+                .with_line_number(true)
+                .with_filter(log_filter.clone()),
+        )
+}
+
+/// The log layer's directives: `RUST_LOG` when it parses, else `log.level`.
+/// `RUST_LOG` stops here and never reaches the span layer.
+pub(crate) fn log_filter(configured_level: &str) -> EnvFilter {
+    EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::try_new(configured_level).expect("validated at load"))
+}
+
 /// Installs JSON logging on stdout, with the OTLP span layer beside it when
 /// `otel.enabled`. One object per line, with the event fields flattened into
 /// it so `jq` reaches them directly. `RUST_LOG` overrides the configured level,
 /// which is handy in a container where the config file is fixed. Every level
 /// goes to stdout.
 ///
+/// The two layers are filtered separately. `log.level` and `RUST_LOG` decide
+/// what is logged; `otel.span_filter` decides which spans are exported, so
+/// quieting the logs leaves the traces as they are.
+///
 /// Returns the span provider to flush at shutdown, or `None` when tracing is
 /// off or the exporter could not be built. A collector switchman cannot reach
 /// is not a reason to refuse to start: the failure is logged and the router
 /// serves without traces.
 ///
-/// Governing: ADR-0007, SPEC-0004 REQ "OTLP Export to the Configured Endpoint".
+/// Governing: ADR-0007, SPEC-0004 REQ "OTLP Export to the Configured Endpoint"
+/// and REQ "One Request Span Per Inbound Request".
 pub fn init_logging(
     configured_level: &str,
     otel: &crate::config::Otel,
 ) -> Result<Option<SdkTracerProvider>, tracing_subscriber::util::TryInitError> {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::try_new(configured_level).expect("validated at load"));
     let provider = match crate::spans::init(otel) {
         Ok(provider) => provider,
         Err(err) => {
@@ -54,16 +97,7 @@ pub fn init_logging(
     let spans = provider
         .as_ref()
         .map(|provider| tracing_opentelemetry::layer().with_tracer(provider.tracer(SERVICE_NAME)));
-    tracing_subscriber::registry()
-        .with(filter)
-        .with(
-            tracing_subscriber::fmt::layer()
-                .json()
-                .flatten_event(true)
-                .with_line_number(true),
-        )
-        .with(spans)
-        .try_init()?;
+    stack(log_filter(configured_level), &otel.span_filter, spans).try_init()?;
     Ok(provider)
 }
 

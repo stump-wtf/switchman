@@ -47,7 +47,7 @@ silently ignored. A complete, commented file is in
 | `routing` | `router` (`static-priority` or `least-in-flight`), `retries_per_candidate`, `connect_timeout_seconds`, `attempt_timeout_seconds` |
 | `breaker` | `failures`, `open_seconds` |
 | `session` | `headers`, `ttl_seconds`, `max_entries`, `spill_in_flight` |
-| `otel` | `enabled`, `endpoint` (OTLP/JSON, default `http://127.0.0.1:4318`) |
+| `otel` | `enabled`, `endpoint` (OTLP/JSON, default `http://127.0.0.1:4318`), `span_filter` (which spans are exported) |
 | `backends` | One `[[backends]]` table per upstream: `name`, `url`, optional `api_key` and `agent`, `forward_authorization`, and `models` |
 
 `auth.token` and a backend's `api_key` are secrets. `--check-config` prints
@@ -122,6 +122,24 @@ straight into Loki, Vector or anything else that reads JSON. The level is
 and takes per-crate directives, such as `RUST_LOG=info,tokio=warn`. Startup
 configuration errors print to stderr as plain text, since logging is not up
 yet.
+
+### Traces
+
+Spans go to `{otel.endpoint}/v1/traces` as OTLP/JSON when `otel.enabled` is
+true. Which spans are exported is `otel.span_filter`
+(`SWITCHMAN_OTEL__SPAN_FILTER`), in the same directive syntax as `RUST_LOG`.
+The default is `switchman=info`: switchman's own spans at `INFO` and above,
+and none from hyper, h2 or tokio, which open a `TRACE` span for nearly
+everything they do. A bare level such as `trace` exports every span. The
+setting replaces the default and does not add to it: `hyper=trace` alone
+exports hyper's spans and none of switchman's, so write
+`switchman=info,hyper=trace` to have both.
+
+The two filters are independent. `log.level` and `RUST_LOG` decide what goes
+to stdout and nothing else; `otel.span_filter` decides what is exported and
+nothing else. Setting `log.level = "warn"` or `RUST_LOG=warn` quiets the
+logs and leaves the traces as they were. An invalid `otel.span_filter` fails
+at startup and under `--check-config`, naming the key.
 
 ```json
 {"timestamp":"2026-12-25T18:00:00.123456Z","level":"INFO","message":"request","method":"GET","path":"/metrics","status":"200","duration_ms":0.31,"target":"switchman::server","line_number":65}

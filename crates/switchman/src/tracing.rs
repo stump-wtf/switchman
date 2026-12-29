@@ -9,6 +9,12 @@
 //!   lifecycle. The spans themselves come later; this installs the pipeline.
 //! @joestump-agent 12/28/2026 - The retry comment said the worker sends a
 //!   failed batch again on its next tick. It does not: the batch is dropped.
+//! @joestump 12/28/2026 - No log line carries the endpoint's userinfo any
+//!   more: a collector URL may hold a password, so the failed-batch warning
+//!   names scheme and host only and masks the credential in the error.
+//! @joestump-agent 12/29/2026 - The credential is now everything before
+//!   the last `@`, with or without a scheme. An endpoint written without a
+//!   scheme, or with a raw `/` in its password, was printed with it.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -60,27 +66,39 @@ pub fn init(otel: &crate::config::Otel) -> Result<Option<SdkTracerProvider>, Ini
     if !otel.enabled {
         return Ok(None);
     }
-    let exporter = span_exporter(&otel.endpoint)?;
+    let exporter =
+        span_exporter(&otel.endpoint).map_err(|err| InitError::new(err, &otel.endpoint))?;
     Ok(Some(provider(exporter)))
 }
 
 /// Why the span pipeline could not be built. Only the exporter's own settings
 /// can fail here; an unreachable collector is not a build error, since nothing
-/// is contacted until the first batch.
+/// is contacted until the first batch. The error is printed at startup, so it
+/// keeps the endpoint's credential out of its message.
 #[derive(Debug)]
-pub struct InitError(opentelemetry_otlp::ExporterBuildError);
+pub struct InitError {
+    source: opentelemetry_otlp::ExporterBuildError,
+    credential: Option<String>,
+}
 
 impl std::fmt::Display for InitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "could not build the otlp span exporter: {}", self.0)
+        write!(
+            f,
+            "could not build the otlp span exporter: {}",
+            without_credential(&self.source.to_string(), self.credential.as_deref())
+        )
     }
 }
 
 impl std::error::Error for InitError {}
 
-impl From<opentelemetry_otlp::ExporterBuildError> for InitError {
-    fn from(err: opentelemetry_otlp::ExporterBuildError) -> Self {
-        Self(err)
+impl InitError {
+    fn new(source: opentelemetry_otlp::ExporterBuildError, endpoint: &str) -> Self {
+        Self {
+            source,
+            credential: credential(endpoint).map(str::to_owned),
+        }
     }
 }
 
@@ -112,16 +130,20 @@ pub fn shutdown(provider: Option<SdkTracerProvider>) {
     }
 }
 
-/// The OTLP/JSON exporter for `endpoint`. The signal path is appended here
-/// rather than left to the crate, whose programmatic endpoint is used as
-/// given, so the request really goes to `{endpoint}/v1/traces`.
+/// `{endpoint}/v1/traces`: the signal path is appended here rather than left
+/// to the crate, whose programmatic endpoint is used as given.
+fn traces_url(endpoint: &str) -> String {
+    format!("{}/v1/traces", endpoint.trim_end_matches('/'))
+}
+
+/// The OTLP/JSON exporter for `endpoint`.
 fn span_exporter(
     endpoint: &str,
 ) -> Result<
     ReportingExporter<opentelemetry_otlp::SpanExporter>,
     opentelemetry_otlp::ExporterBuildError,
 > {
-    let url = format!("{}/v1/traces", endpoint.trim_end_matches('/'));
+    let url = traces_url(endpoint);
     let inner = opentelemetry_otlp::SpanExporter::builder()
         .with_http()
         .with_endpoint(url.clone())
@@ -132,7 +154,87 @@ fn span_exporter(
         // its spans are lost; the next tick sends the spans that came after.
         .with_retry_policy(opentelemetry_otlp::RetryPolicy::disabled())
         .build()?;
-    Ok(ReportingExporter::new(inner, url))
+    Ok(ReportingExporter::with_url(inner, &url))
+}
+
+/// Splits a URL after its scheme: `("http", "user:pw@collector:4318")`. What
+/// stands before `://` counts as a scheme only when it is spelled like one,
+/// so a password that holds `://` is never taken for a scheme and printed.
+fn after_scheme(url: &str) -> (&str, &str) {
+    match url.split_once("://") {
+        Some((scheme, rest))
+            if scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) =>
+        {
+            (scheme, rest)
+        }
+        _ => ("", url),
+    }
+}
+
+/// The credential of a URL: everything between its scheme, if it has one,
+/// and its last `@`, such as `user:password` in
+/// `http://user:password@collector:4318`. `None` when the URL holds no `@`,
+/// so a URL without a credential is logged as it is.
+///
+/// The whole URL is searched and not its authority alone. An endpoint with
+/// no scheme, or with a raw `/`, `?` or `#` in its password, is not a valid
+/// URL, and those are the endpoints the exporter refuses or cannot reach: the
+/// ones that get logged. A URL with an `@` in its path or query is masked
+/// further than it needs, which costs a vaguer log line and no more.
+///
+/// Governing: ADR-0007, SPEC-0004 REQ "Error Handling Standards"
+fn credential(url: &str) -> Option<&str> {
+    let (_, rest) = after_scheme(url);
+    let at = rest.rfind('@')?;
+    (at > 0).then(|| &rest[..at])
+}
+
+/// What a log line may say about `url`: scheme and host, with nothing that
+/// stands before the last `@` and nothing after the authority.
+fn endpoint_for_log(url: &str) -> String {
+    let (scheme, rest) = after_scheme(url);
+    let rest = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if scheme.is_empty() {
+        authority.to_owned()
+    } else {
+        format!("{scheme}://{authority}")
+    }
+}
+
+/// Governing: ADR-0007, SPEC-0004 REQ "Error Handling Standards"
+///
+/// `text` with the credential masked: every copy of `secret` as it was
+/// written, and the userinfo of every URL in the text however it is spelled,
+/// since a client may report the URL it normalized (`p@ss` as `p%40ss`).
+fn without_credential(text: &str, secret: Option<&str>) -> String {
+    let Some(secret) = secret else {
+        return text.to_owned();
+    };
+    let text = text.replace(secret, "***");
+    // Clients disagree on which bytes they escape, so no encoding of the
+    // secret is matched. Whatever stands between `://` and an `@` in the same
+    // word is userinfo, whatever its spelling.
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(start) = rest.find("://") {
+        let (head, tail) = rest.split_at(start + 3);
+        out.push_str(head);
+        let word = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '\'' | '"' | ')'))
+            .unwrap_or(tail.len());
+        rest = match tail[..word].rfind('@') {
+            Some(at) => {
+                out.push_str("***");
+                &tail[at..]
+            }
+            None => tail,
+        };
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The provider every exporter shares: the service name resource and a batch
@@ -159,22 +261,29 @@ where
 }
 
 /// Wraps an exporter to log a failed batch as one structured warning, rate
-/// limited, with the endpoint and batch size the operator needs. The error is
-/// still returned, so the SDK's own accounting is unchanged.
+/// limited, with the collector's scheme and host and the batch size the
+/// operator needs. The URL is kept only to find its credential, which never
+/// reaches the log: a collector URL may carry a password. The error is still
+/// returned, so the SDK's own accounting is unchanged.
 ///
-/// Governing: ADR-0007, SPEC-0004 REQ "Error Handling Standards".
+/// Governing: ADR-0007, SPEC-0004 REQ "Error Handling Standards"
+///
+/// @joestump 12/28/2026 - The warning names scheme and host, not the URL as
+///   configured, and masks the credential in the error text.
 #[derive(Debug)]
 struct ReportingExporter<E> {
     inner: E,
     endpoint: String,
+    credential: Option<String>,
     last_warning: Arc<Mutex<Option<Instant>>>,
 }
 
 impl<E> ReportingExporter<E> {
-    fn new(inner: E, endpoint: String) -> Self {
+    fn with_url(inner: E, endpoint: &str) -> Self {
         Self {
             inner,
-            endpoint,
+            endpoint: endpoint.to_owned(),
+            credential: credential(endpoint).map(str::to_owned),
             last_warning: Arc::new(Mutex::new(None)),
         }
     }
@@ -203,8 +312,8 @@ impl<E: opentelemetry_sdk::trace::SpanExporter> opentelemetry_sdk::trace::SpanEx
             && self.warn_due(Instant::now())
         {
             tracing::warn!(
-                error = %err,
-                endpoint = %self.endpoint,
+                error = %without_credential(&err.to_string(), self.credential.as_deref()),
+                endpoint = %endpoint_for_log(&self.endpoint),
                 batch_size = size,
                 "failed to export trace batch: otlp endpoint unreachable or rejecting"
             );
@@ -316,6 +425,7 @@ mod tests {
             enabled: false,
             // Nothing listens here, and nothing should try to reach it.
             endpoint: "http://127.0.0.1:1".to_string(),
+            ..Otel::default()
         };
         let provider = init(&otel).expect("disabled builds");
         assert!(provider.is_none(), "no provider when tracing is disabled");
@@ -344,6 +454,7 @@ mod tests {
         let otel = Otel {
             enabled: false,
             endpoint: "http://127.0.0.1:1".to_string(),
+            ..Otel::default()
         };
         assert!(init(&otel).expect("disabled builds").is_none());
 
@@ -369,12 +480,255 @@ mod tests {
         );
     }
 
+    /// Runs `body` under the stack the binary installs, with an in-memory
+    /// exporter in place of the OTLP one, and returns the names of the spans
+    /// it exported.
+    fn exported(log_level: &str, span_filter: &str, body: impl FnOnce()) -> Vec<String> {
+        let (provider, exporter) = recording_provider();
+        let tracer = provider.tracer(SERVICE_NAME);
+        let subscriber = crate::observability::stack(
+            tracing_subscriber::EnvFilter::try_new(log_level).expect("log directives parse"),
+            span_filter,
+            Some(tracing_opentelemetry::layer().with_tracer(tracer)),
+        );
+        tracing::subscriber::with_default(subscriber, body);
+        let spans = exporter.spans.get_finished_spans().expect("spans");
+        let names = spans.iter().map(|span| span.name.to_string()).collect();
+        provider.shutdown().expect("shutdown");
+        names
+    }
+
+    /// A span a dependency would open: TRACE, under its own target.
+    fn dependency_span() -> tracing::Span {
+        tracing::trace_span!(target: "hyper", "encode_headers")
+    }
+
+    #[test]
+    fn an_info_span_is_exported_with_the_log_level_at_warn() {
+        let names = exported("warn", &Otel::default().span_filter, || {
+            let span = tracing::info_span!("request");
+            let _entered = span.enter();
+        });
+        assert_eq!(
+            names,
+            ["request"],
+            "a WARN log level still exports the request span"
+        );
+    }
+
+    #[test]
+    fn the_log_level_does_not_decide_what_is_exported() {
+        let default = Otel::default().span_filter;
+        // log level, exported names
+        let tests = [
+            ("error", vec!["request"]),
+            ("warn", vec!["request"]),
+            ("info", vec!["request"]),
+            ("debug", vec!["request"]),
+            ("trace", vec!["request"]),
+            ("off", vec!["request"]),
+        ];
+        for (level, want) in tests {
+            let names = exported(level, &default, || {
+                let span = tracing::info_span!("request");
+                let _entered = span.enter();
+                // Below the span filter, whatever the log level says.
+                let detail = tracing::debug_span!("policy");
+                let _entered = detail.enter();
+            });
+            assert_eq!(names, want, "log level {level}");
+        }
+    }
+
+    #[test]
+    fn a_dependency_trace_span_is_exported_only_when_the_span_filter_admits_it() {
+        let default = Otel::default().span_filter;
+        let body = || {
+            let span = dependency_span();
+            let _entered = span.enter();
+        };
+        assert_eq!(
+            exported("trace", &default, body),
+            Vec::<String>::new(),
+            "not by default"
+        );
+        assert_eq!(
+            exported("error", "trace", body),
+            ["encode_headers"],
+            "a span filter of trace exports it, even with the logs off"
+        );
+        assert_eq!(
+            exported("error", "hyper=trace", body),
+            ["encode_headers"],
+            "and a directive for that target alone exports it"
+        );
+        let names = exported("error", "hyper=trace", || {
+            let _ = dependency_span();
+            let span = tracing::info_span!("request");
+            let _entered = span.enter();
+        });
+        assert_eq!(
+            names,
+            ["encode_headers"],
+            "a directive for one target replaces the default, so switchman's own spans are no longer exported"
+        );
+    }
+
+    /// `RUST_LOG` replaces the log directives and leaves the span filter
+    /// alone. The process environment is global, so this holds the config
+    /// tests' lock.
+    #[test]
+    fn rust_log_overrides_the_log_filter_and_not_the_span_filter() {
+        let _guard = crate::config::tests::ENV
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: no other test touches the environment while the lock is held.
+        unsafe { std::env::set_var("RUST_LOG", "off") };
+        // `RUST_LOG` won: the log filter admits nothing at all. Its ceiling
+        // is read off the filter itself, since tests run in parallel and the
+        // span stack is what is under test here.
+        let log_filter = crate::observability::log_filter("info");
+        assert_eq!(
+            log_filter.max_level_hint(),
+            Some(tracing::level_filters::LevelFilter::OFF),
+            "RUST_LOG=off replaces log.level"
+        );
+        let (provider, exporter) = recording_provider();
+        let tracer = provider.tracer(SERVICE_NAME);
+        let subscriber = crate::observability::stack(
+            log_filter,
+            &Otel::default().span_filter,
+            Some(tracing_opentelemetry::layer().with_tracer(tracer)),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!("request");
+            let _entered = span.enter();
+        });
+        // SAFETY: same lock, same guarantee.
+        unsafe { std::env::remove_var("RUST_LOG") };
+        assert_eq!(
+            crate::observability::log_filter("info").max_level_hint(),
+            Some(tracing::level_filters::LevelFilter::INFO),
+            "without RUST_LOG the configured level decides"
+        );
+        let spans = exporter.spans.get_finished_spans().expect("spans");
+        assert_eq!(
+            spans
+                .iter()
+                .map(|span| span.name.clone())
+                .collect::<Vec<_>>(),
+            ["request"],
+            "and the request span is still exported"
+        );
+        provider.shutdown().expect("shutdown");
+    }
+
     #[test]
     fn endpoint_gets_the_traces_path_once() {
-        let exporter = span_exporter("http://127.0.0.1:4318").expect("exporter builds");
-        assert_eq!(exporter.endpoint, "http://127.0.0.1:4318/v1/traces");
-        let trailing = span_exporter("http://127.0.0.1:4318/").expect("exporter builds");
-        assert_eq!(trailing.endpoint, "http://127.0.0.1:4318/v1/traces");
+        assert_eq!(
+            traces_url("http://127.0.0.1:4318"),
+            "http://127.0.0.1:4318/v1/traces"
+        );
+        assert_eq!(
+            traces_url("http://127.0.0.1:4318/"),
+            "http://127.0.0.1:4318/v1/traces"
+        );
+    }
+
+    #[test]
+    fn a_credential_in_the_endpoint_stays_out_of_every_log_line() {
+        // url, credential, what a log line may name
+        let tests = [
+            (
+                "http://collector:4318/v1/traces",
+                None,
+                "http://collector:4318",
+            ),
+            (
+                "https://user:s3cr3t@collector:4318/v1/traces",
+                Some("user:s3cr3t"),
+                "https://collector:4318",
+            ),
+            ("https://user@collector/", Some("user"), "https://collector"),
+            ("collector:4318", None, "collector:4318"),
+            // Not valid URLs, and so the ones an operator gets a log line
+            // about: no scheme, and a password with a raw delimiter in it.
+            (
+                "user:s3cr3t@collector:4318",
+                Some("user:s3cr3t"),
+                "collector:4318",
+            ),
+            (
+                "http://user:s3/cr3t@collector:4318",
+                Some("user:s3/cr3t"),
+                "http://collector:4318",
+            ),
+            (
+                "http://user:s3#cr3t@collector:4318/v1/traces",
+                Some("user:s3#cr3t"),
+                "http://collector:4318",
+            ),
+            (
+                "user:s3://cr3t@collector",
+                Some("user:s3://cr3t"),
+                "collector",
+            ),
+            ("http://user:s3cr3t@", Some("user:s3cr3t"), "http://"),
+        ];
+        for (url, secret, named) in tests {
+            assert_eq!(credential(url), secret, "{url}");
+            let shown = endpoint_for_log(url);
+            assert_eq!(shown, named, "{url}");
+            assert!(
+                !shown.contains("cr3t") && !shown.contains("s3") && !shown.contains("user"),
+                "{url}: {shown}"
+            );
+        }
+        // An error quoting the URL, as written and as a client normalized
+        // it, loses the credential and keeps the rest.
+        let secret = "user:s3cr3t";
+        let got = without_credential(
+            "post to https://user:s3cr3t@collector:4318/v1/traces failed (https://user:s3cr3t@collector:4318)",
+            Some(secret),
+        );
+        assert_eq!(
+            got,
+            "post to https://***@collector:4318/v1/traces failed (https://***@collector:4318)"
+        );
+        assert_eq!(
+            without_credential("https://user%3As3cr3t@collector:4318", Some(secret)),
+            "https://***@collector:4318"
+        );
+        assert_eq!(without_credential("plain", None), "plain");
+        // The spelling the `url` crate gives a password with an `@` in it:
+        // the separator stays, the `@` is escaped.
+        assert_eq!(
+            without_credential(
+                "error sending request for url (http://user:p%40ss@collector:4318/v1/traces)",
+                Some("user:p@ss"),
+            ),
+            "error sending request for url (http://***@collector:4318/v1/traces)"
+        );
+    }
+
+    /// The exporter refuses an endpoint with no scheme, and that error is the
+    /// one printed at startup. It quotes the endpoint as configured.
+    #[test]
+    fn an_endpoint_the_exporter_refuses_is_reported_without_its_credential() {
+        let otel = Otel {
+            enabled: true,
+            endpoint: "user:s3cr3t@collector:4318".to_string(),
+            ..Otel::default()
+        };
+        let Err(err) = init(&otel) else {
+            panic!("an endpoint with no scheme builds no exporter");
+        };
+        let shown = err.to_string();
+        assert!(
+            !shown.contains("s3cr3t") && !shown.contains("user"),
+            "{shown}"
+        );
+        assert!(shown.contains("@collector:4318"), "{shown}");
     }
 
     /// A local OTLP collector: one accepted POST, returned as its request
@@ -437,6 +791,7 @@ mod tests {
         let otel = Otel {
             enabled: true,
             endpoint: endpoint.clone(),
+            ..Otel::default()
         };
         let provider = init(&otel).expect("builds").expect("enabled");
         let tracer = provider.tracer(SERVICE_NAME);
@@ -478,6 +833,7 @@ mod tests {
         let otel = Otel {
             enabled: true,
             endpoint: "http://127.0.0.1:1".to_string(),
+            ..Otel::default()
         };
         let provider = init(&otel).expect("builds").expect("enabled");
         let tracer = provider.tracer(SERVICE_NAME);
