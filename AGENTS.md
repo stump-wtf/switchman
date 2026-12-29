@@ -12,9 +12,11 @@ This file covers only what is specific to switchman. Project-wide agent rules
 failover state machine in the core, and a binary that serves health, readiness
 and a Prometheus scrape with JSON logs, behind an accept loop that speaks
 HTTP/1.1 and HTTP/2 and applies the inbound controls to every route an
-adapter declares (none is compiled in yet). The proxy, CEL policy,
-classification and OpenTelemetry export are unbuilt; the README's "What it
-will do" list is intent, not behaviour. `otel.endpoint` is a config setting nothing reads yet.
+adapter declares, and that proxies `POST /v1/chat/completions` to the
+configured backends, failing over only before an attempt commits. CEL policy,
+classification, session pinning and OpenTelemetry spans are unbuilt; the
+README's "What it will do" list is intent beyond that, not behaviour.
+`otel.endpoint` is a config setting nothing reads yet.
 
 ## Crate map
 
@@ -24,28 +26,32 @@ will do" list is intent, not behaviour. `otel.endpoint` is a config setting noth
 - `crates/switchman`: the shell. The binary: `tokio` + `axum` HTTP and SSE,
   classifiers, protocol clients, configuration, tracing. Its files today: the
   CLI (`src/main.rs`), configuration (`src/config.rs`), logging and metrics
-  (`src/observability.rs`), the router (`src/server.rs`) and the inbound half
-  of the shared transport (`src/transport.rs`): the accept loop with its
-  header timeout and drain, the token, `Origin`, body limit and in-flight
-  controls on the adapters' routes, the security headers, and the `Dispatch`
-  the proxy handler will implement. Not yet
-  wired into the binary: the shared upstream client (`src/upstream.rs`).
+  (`src/observability.rs`), the router (`src/server.rs`), the inbound half of
+  the shared transport (`src/transport.rs`): the accept loop with its header
+  timeout and drain, the token, `Origin`, body limit and in-flight controls
+  on the adapters' routes, the security headers, and the `Dispatch` the proxy
+  handler implements; the outbound half (`src/upstream.rs`): the one pooled
+  client to the backends; the routing state (`src/state.rs`): the in-flight
+  counts and breakers behind one mutex, the atomic routing step and the
+  reservation guard; and the proxy handler (`src/proxy.rs`), which drives the
+  core's machine per request: an attempt runs inside the response future up
+  to commit, held frames go first, and after commit the backend's bytes pass
+  through unchanged.
   The protocol adapters (`src/adapters/`) hold the traffic half of one trait,
   the registry that refuses a route claimed twice, and contract tests that
-  take any adapter with recorded traffic; the binary registers none yet and
-  answers a request that passes the controls with `501 proxy_not_built`.
-  A real adapter calls
-  `adapters::contract::check` with its own samples; `src/adapters/testing.rs`
-  holds a test adapter for an invented protocol and one broken adapter per
-  rule.
-  The first real adapter is `src/adapters/chat.rs`: the request half of
+  take any adapter with recorded traffic. The binary registers the chat
+  adapter, `src/adapters/chat.rs`: the request half of
   `POST /v1/chat/completions`, read into the view and rewritten by exact
-  field text (`adapters::TopFields`). Its response half is
-  `src/adapters/sse.rs`: a byte-level splitter that gives back SSE frames
-  in their original bytes whatever the chunk boundaries, and a pure
-  classifier that reads one frame, and its HTTP status, into one of seven
-  frame kinds with a fixed effect (only content and tool-call deltas
-  commit) and reads usage exactly when the backend reported it.
+  field text (`adapters::TopFields`), with its response half in
+  `src/adapters/sse.rs`: a byte-level splitter that gives back SSE frames in
+  their original bytes whatever the chunk boundaries, and a pure classifier
+  that reads one frame, and its HTTP status, into one of seven frame kinds
+  with a fixed effect (only content and tool-call deltas commit) and reads
+  usage exactly when the backend reported it.
+  A real adapter calls `adapters::contract::check` with its own samples;
+  `src/adapters/testing.rs` holds a test adapter for an invented protocol,
+  a variant of it for requests that are not safe to repeat, and one broken
+  adapter per rule.
 
 Shared dependencies are declared once under `[workspace.dependencies]` in the
 root `Cargo.toml` and pulled in by crates with `crate.workspace = true`.

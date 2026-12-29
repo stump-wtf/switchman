@@ -8,9 +8,11 @@ small config file, no database, no admin console.
 failover state machine, health and readiness endpoints, JSON logs, a
 Prometheus scrape, and the inbound controls for every route a protocol
 adapter declares: bearer token, the `Origin` rule, the body size limit, the
-in-flight cap and security headers, on HTTP/1.1 and HTTP/2 alike. No adapter
-is compiled in yet, and routing, policy, classification, tracing and the
-proxy itself land in later changes, so nothing is proxied yet.
+in-flight cap and security headers, on HTTP/1.1 and HTTP/2 alike. It proxies
+`POST /v1/chat/completions` to the configured backends and fails over only
+until an attempt commits; after that the backend's bytes pass through as
+they came. Policy, classification, session pinning and tracing spans land in
+later changes.
 
 ## What it will do
 
@@ -85,6 +87,7 @@ On the listen address it serves:
 
 | Path | Purpose |
 |---|---|
+| `/v1/chat/completions` | OpenAI-compatible chat proxy, streaming and not. Failed over between backends until an answer begins. |
 | `/healthz` | Liveness: the process is up. |
 | `/readyz` | Readiness: it accepts traffic. |
 | `/metrics` | Prometheus scrape, text format. Off with `SWITCHMAN_METRICS__ENABLED=false`. |
