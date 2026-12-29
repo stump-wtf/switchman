@@ -6,6 +6,10 @@
 // check is proven to be able to fail.
 //
 // @joestump 12/28/2026 - Added for issue #17.
+// @joestump-agent 12/29/2026 - Each broken adapter is now matched to the
+//   check that must catch it, by its detail. `FailsAfterCommit` kept state,
+//   so the purity check caught it and the test passed with its own check
+//   deleted. Added `EditsContent`.
 
 use super::contract::{self, Frame, NO_CONTENT, Samples};
 use super::{
@@ -15,6 +19,9 @@ use super::{
 use crate::config::{Backend, Model};
 
 const TEXT: &str = "the quick brown fox jumps over the lazy dog";
+
+/// The text of the samples' second content frame.
+const LATER_DELTA: &str = " there";
 
 /// The invented protocol. A request names a target, a session and messages;
 /// a response is a stream of JSON lines, blank lines included, each with a
@@ -212,15 +219,16 @@ pub enum Fault {
     ForeignError,
     /// Drops a part of the request while rewriting it.
     DropsTools,
+    /// Changes message text while rewriting it.
+    EditsContent,
 }
 
-/// A correct echo adapter with exactly one fault.
+/// A correct echo adapter with exactly one fault. Like every adapter it
+/// keeps no state, so the only check a fault can trip is its own.
 pub struct Broken {
     pub name: &'static str,
     pub fault: Fault,
     echo: Echo,
-    /// Set once a frame committed, for `FailsAfterCommit`.
-    committed: std::sync::atomic::AtomicBool,
 }
 
 impl Broken {
@@ -229,7 +237,6 @@ impl Broken {
             name,
             fault,
             echo: Echo::new(),
-            committed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -261,11 +268,11 @@ impl ProtocolAdapter for Broken {
             Fault::CommitsEarly if reading.effect == Effect::Neutral => {
                 Reading::new(Effect::Commit)
             }
+            // The second delta of the samples, told by its bytes: the first
+            // one committed, so this fails after the commit.
             Fault::FailsAfterCommit
                 if reading.effect == Effect::Commit
-                    && self
-                        .committed
-                        .swap(true, std::sync::atomic::Ordering::Relaxed) =>
+                    && String::from_utf8_lossy(frame).contains(LATER_DELTA) =>
             {
                 Reading::new(Effect::Fail)
             }
@@ -287,6 +294,12 @@ impl ProtocolAdapter for Broken {
             }
             return serde_json::to_vec(&json)
                 .map_err(|_| SwitchmanError::new(500, "internal", "could not rewrite"));
+        }
+        if self.fault == Fault::EditsContent {
+            return Ok(String::from_utf8_lossy(&out)
+                .replace("fox", "cat")
+                .replace("second", "third")
+                .into_bytes());
         }
         Ok(out)
     }
@@ -335,7 +348,10 @@ pub fn samples() -> Samples {
                 content: false,
             },
             frame(200, serde_json::json!({"kind": "delta", "text": "hello"})),
-            frame(200, serde_json::json!({"kind": "delta", "text": " there"})),
+            frame(
+                200,
+                serde_json::json!({"kind": "delta", "text": LATER_DELTA}),
+            ),
             frame(
                 200,
                 serde_json::json!({"kind": "end", "task": "t9", "usage": [12, 3, 15]}),
@@ -367,20 +383,51 @@ fn the_invented_protocol_passes_every_rule() {
 
 #[test]
 fn one_broken_adapter_per_rule_fails_and_is_named() {
+    // fault, the rule it breaks, what the one check that catches it says
     let cases = [
-        (Fault::LeaksContent, NO_CONTENT),
-        (Fault::CommitsEarly, contract::COMMIT_ON_CONTENT),
-        (Fault::FailsAfterCommit, contract::COMMIT_ON_CONTENT),
-        (Fault::SkipsCommit, contract::COMMIT_ON_CONTENT),
-        (Fault::ForeignError, contract::OWN_ERRORS),
-        (Fault::DropsTools, contract::REWRITE_IS_FAITHFUL),
+        (Fault::LeaksContent, NO_CONTENT, "holds message text"),
+        (
+            Fault::CommitsEarly,
+            contract::COMMIT_ON_CONTENT,
+            "commits before any content",
+        ),
+        (
+            Fault::FailsAfterCommit,
+            contract::COMMIT_ON_CONTENT,
+            "fails after the commit",
+        ),
+        (
+            Fault::SkipsCommit,
+            contract::COMMIT_ON_CONTENT,
+            "did not commit the attempt",
+        ),
+        (
+            Fault::ForeignError,
+            contract::OWN_ERRORS,
+            "not one of the protocol",
+        ),
+        (
+            Fault::DropsTools,
+            contract::REWRITE_IS_FAITHFUL,
+            "reads differently",
+        ),
+        (
+            Fault::EditsContent,
+            contract::REWRITE_IS_FAITHFUL,
+            "lost message text",
+        ),
     ];
-    for (fault, rule) in cases {
+    for (fault, rule, says) in cases {
         let broken = Broken::new("broken", fault);
         let violations = contract::check(&broken, &samples());
+        // Every violation comes from the fault's own check. Several rules
+        // share a name, so the rule alone would let another check stand in.
         assert!(
-            violations.iter().any(|v| v.rule == rule),
-            "{fault:?}: wanted {rule}, got {violations:?}"
+            !violations.is_empty()
+                && violations
+                    .iter()
+                    .all(|v| v.rule == rule && v.detail.contains(says)),
+            "{fault:?}: wanted only \"{says}\" under {rule}, got {violations:?}"
         );
         assert!(violations.iter().all(|v| v.adapter == "broken"));
         let text = violations[0].to_string();
