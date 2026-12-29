@@ -38,6 +38,14 @@ will do" list is intent, not behaviour. `otel.endpoint` is a config setting noth
   `adapters::contract::check` with its own samples; `src/adapters/testing.rs`
   holds a test adapter for an invented protocol and one broken adapter per
   rule.
+  The first real adapter is `src/adapters/chat.rs`: the request half of
+  `POST /v1/chat/completions`, read into the view and rewritten by exact
+  field text (`adapters::TopFields`). Its response half is
+  `src/adapters/sse.rs`: a byte-level splitter that gives back SSE frames
+  in their original bytes whatever the chunk boundaries, and a pure
+  classifier that reads one frame, and its HTTP status, into one of seven
+  frame kinds with a fixed effect (only content and tool-call deltas
+  commit) and reads usage exactly when the backend reported it.
 
 Shared dependencies are declared once under `[workspace.dependencies]` in the
 root `Cargo.toml` and pulled in by crates with `crate.workspace = true`.
