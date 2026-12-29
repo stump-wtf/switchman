@@ -148,6 +148,37 @@ jobs:
           load: true
           tags: ${{ env.SCAN }}
           cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache
+      - name: Smoke test
+        # A build that compiles can still ship a binary that dies as it
+        # starts, so run the image the way it ships and ask it for /healthz.
+        # The image is scratch, with no shell or client in it, and the job's
+        # own network may not reach a sibling container: the request comes
+        # from a second container that shares the first one's network.
+        #
+        # @joestump-agent 12/28/2026 - Added. The amd64 image built under
+        #   emulation on an arm64 Mac compiled and then panicked at startup;
+        #   nothing here would have caught the same on a runner.
+        env:
+          SMOKE: switchman-smoke-${{ gitea.run_id }}
+          # Pinned for the same reason as the scanner below.
+          PROBE: busybox:1.37.0
+        run: |
+          docker run -d --name "${SMOKE}" "${SCAN}" >/dev/null
+          trap 'docker rm -f "${SMOKE}" >/dev/null 2>&1 || true' EXIT
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            sleep 1
+            # Stop at a container that has exited: joining its network can
+            # hang instead of failing.
+            [ "$(docker inspect -f '{{.State.Running}}' "${SMOKE}")" = true ] || break
+            if docker run --rm --network "container:${SMOKE}" "${PROBE}" \
+                wget -q -T 2 -O /dev/null http://127.0.0.1:8080/healthz; then
+              echo "/healthz answered on attempt ${attempt}"
+              exit 0
+            fi
+          done
+          echo "::error::the image did not answer /healthz"
+          docker logs "${SMOKE}" 2>&1 | tail -n 40
+          exit 1
       - name: Scan
         # Pinned: the runner never pulls a tag it already holds, so a floating
         # one would freeze at whatever was pulled first. A fixable CRITICAL or
