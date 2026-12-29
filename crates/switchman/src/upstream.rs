@@ -235,9 +235,8 @@ impl UpstreamClient {
     /// Sends one request to a backend. `path` is appended to the backend's
     /// base URL. Headers are forwarded by exclusion; the client's bearer
     /// token never reaches the backend. The backend's `api_key` replaces
-    /// it, or with `forward_authorization` the client's `Authorization`
-    /// passes through unchanged.
-    // Governing: SPEC-0005 REQ "Shared HTTP Transport", REQ "A2A Through a Gateway"; ADR-0010
+    /// it.
+    // Governing: ADR-0008, SPEC-0005 REQ "Shared HTTP Transport"
     pub async fn send(
         &self,
         backend: &Backend,
@@ -323,7 +322,7 @@ fn request_headers(backend: &Backend, headers: &HeaderMap) -> Result<HeaderMap, 
         {
             continue;
         }
-        if name == AUTHORIZATION && !backend.forward_authorization {
+        if name == AUTHORIZATION {
             continue;
         }
         forwarded.append(name.clone(), value.clone());
@@ -400,8 +399,6 @@ mod tests {
                 upstream: None,
                 context_length: None,
             }],
-            agent: None,
-            forward_authorization: false,
         }
     }
 
@@ -514,23 +511,6 @@ mod tests {
         assert_eq!(
             header_value(&head, "authorization"),
             Some("Bearer backend-key")
-        );
-    }
-
-    #[test]
-    fn forward_authorization_passes_the_client_token() {
-        let (url, rx) = serve_once("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
-        let mut target = backend(url);
-        target.agent = Some("research".to_string());
-        target.models.clear();
-        target.forward_authorization = true;
-        let mut headers = HeaderMap::new();
-        headers.insert("authorization", "Bearer caller-token".parse().unwrap());
-        post(&client(), &target, headers);
-        let head = rx.recv_timeout(TIMEOUT).expect("head arrives");
-        assert_eq!(
-            header_value(&head, "authorization"),
-            Some("Bearer caller-token")
         );
     }
 
