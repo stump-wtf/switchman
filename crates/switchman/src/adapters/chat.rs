@@ -3,11 +3,13 @@
 // `POST /v1/chat/completions`. The request is read twice and nothing is
 // copied: the top level once as exact text per field (rewriting and the
 // duplicate check) and the fields switchman needs once as borrowed, typed
-// values (the request view). The response half, the SSE frame splitter
-// and its seven frame kinds, arrives with #22; here a response is read
-// from its status alone, as SPEC-0005 "Chat Error Statuses" fixes it.
+// values (the request view). The response half is `adapters::sse`: the
+// frame splitter and the seven frame kinds, and the status table of
+// SPEC-0005 "Chat Error Statuses" that is read before either.
 //
 // @joestump 12/28/2026 - Added for issue #21.
+// @joestump 12/29/2026 - Frames and bodies are read by `adapters::sse`
+//   for issue #22; the status table moved there unchanged.
 // @joestump-agent 12/29/2026 - A model written with an escape (`Qwen\/Qwen4`,
 //   as PHP's `json_encode` writes it) was read for routing and then not
 //   rewritten. An explicit `null` for `stream` or `tools` was refused.
@@ -16,9 +18,10 @@ use std::borrow::Cow;
 
 use serde::Deserialize;
 
+use super::sse;
 use super::{
-    Effect, Method, ProtocolAdapter, Reading, Request, RequestView, RoleCount, Route,
-    SwitchmanError, TopError, TopFields, Usage,
+    Method, ProtocolAdapter, Reading, Request, RequestView, RoleCount, Route, SwitchmanError,
+    TopError, TopFields,
 };
 use crate::config::Backend;
 
@@ -204,23 +207,6 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-/// The usage object of a response that is not streamed.
-#[derive(Deserialize)]
-struct Completion {
-    #[serde(default)]
-    usage: Option<ReportedUsage>,
-}
-
-#[derive(Deserialize)]
-struct ReportedUsage {
-    #[serde(default)]
-    prompt_tokens: u64,
-    #[serde(default)]
-    completion_tokens: u64,
-    #[serde(default)]
-    total_tokens: u64,
-}
-
 /// Reads the request out of its top level. The parse is additive: every
 /// field switchman does not model is skipped and reaches the backend as
 /// the text it kept.
@@ -262,30 +248,6 @@ fn parse(body: &[u8]) -> Result<(Fields<'_>, Vec<String>, Vec<RoleCount>), Switc
     Ok((chat, tool_names, roles))
 }
 
-impl Chat {
-    /// The reading of a response from its status and body. Frame
-    /// classification arrives with #22.
-    // Governing: SPEC-0005 REQ "Chat Error Statuses"
-    fn read(&self, status: u16, body: &[u8]) -> Reading {
-        if (200..300).contains(&status) {
-            let mut reading = Reading::new(Effect::Commit);
-            reading.usage = serde_json::from_slice::<Completion>(body)
-                .ok()
-                .and_then(|c| c.usage)
-                .map(|usage| Usage {
-                    prompt_tokens: usage.prompt_tokens,
-                    completion_tokens: usage.completion_tokens,
-                    total_tokens: usage.total_tokens,
-                });
-            return reading;
-        }
-        match status {
-            400 | 413 | 422 => Reading::new(Effect::Answer),
-            _ => Reading::new(Effect::Fail),
-        }
-    }
-}
-
 impl ProtocolAdapter for Chat {
     fn name(&self) -> &'static str {
         "chat"
@@ -321,12 +283,17 @@ impl ProtocolAdapter for Chat {
         })
     }
 
+    /// One frame of a streamed answer, by the status table and then the
+    /// frame's kind (`sse::kind`).
+    // Governing: ADR-0002, SPEC-0005 REQ "SSE Response Parsing", REQ "Chat Error Statuses"
     fn read_frame(&self, status: u16, frame: &[u8]) -> Reading {
-        self.read(status, frame)
+        sse::read_frame(status, frame)
     }
 
+    /// The body of an answer that is not streamed.
+    // Governing: ADR-0002, SPEC-0005 REQ "Response Effects", REQ "Chat Error Statuses", REQ "Usage Recorded Exactly When Present"
     fn read_body(&self, status: u16, body: &[u8]) -> Reading {
-        self.read(status, body)
+        sse::read_body(status, body)
     }
 
     /// Replaces `model` when the backend knows it by another name, and
@@ -411,8 +378,10 @@ impl ProtocolAdapter for Chat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapters::Effect;
     use crate::adapters::Registry;
     use crate::adapters::contract::{self, Frame, Samples};
+    use crate::adapters::sse::{self, Kind};
     use crate::adapters::testing::Echo;
     use crate::config::Model;
 
@@ -816,6 +785,8 @@ mod tests {
     #[test]
     fn the_status_decides_between_answer_fail_and_commit() {
         let usage = br#"{"id":"c1","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15}}"#;
+        // A body that is not streamed: the status decides, and a success
+        // commits and reads the usage.
         // status, effect
         let cases = [
             (200u16, Effect::Commit),
@@ -833,7 +804,6 @@ mod tests {
         ];
         for (status, effect) in cases {
             assert_eq!(Chat.read_body(status, usage).effect, effect, "{status}");
-            assert_eq!(Chat.read_frame(status, usage).effect, effect, "{status}");
         }
         let done = Chat.read_body(200, usage);
         assert_eq!(done.usage.map(|u| u.total_tokens), Some(15));
@@ -844,19 +814,69 @@ mod tests {
         assert!(Chat.read_body(200, b"not json").usage.is_none());
     }
 
+    #[test]
+    fn a_frame_is_read_by_its_status_and_then_its_kind() {
+        let delta = b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+        let done = b"data: [DONE]\n\n";
+        // A non-`2xx` status is the table, whatever the frame says: the
+        // request is wrong everywhere, or the backend is.
+        // status, effect
+        let cases = [
+            (400u16, Effect::Answer),
+            (413, Effect::Answer),
+            (422, Effect::Answer),
+            (302, Effect::Fail),
+            (401, Effect::Fail),
+            (404, Effect::Fail),
+            (429, Effect::Fail),
+            (500, Effect::Fail),
+        ];
+        for (status, effect) in cases {
+            assert_eq!(Chat.read_frame(status, delta).effect, effect, "{status}");
+            assert_eq!(Chat.read_frame(status, done).effect, effect, "{status}");
+            assert_eq!(
+                Chat.read_frame(status, b"nonsense").effect,
+                effect,
+                "{status}"
+            );
+        }
+        // A success is the frame's kind.
+        assert_eq!(Chat.read_frame(200, delta).effect, Effect::Commit);
+        assert_eq!(Chat.read_frame(200, done).effect, Effect::End);
+        assert_eq!(
+            Chat.read_frame(200, b"data: nonsense\n\n").effect,
+            Effect::Fail
+        );
+    }
+
+    /// The recorded stream of issue #22, frame by frame, as the contract
+    /// samples hold it: each frame in its original bytes, marked with
+    /// whether it carries content for the client.
+    fn recorded_stream() -> Vec<Frame> {
+        let frames = sse::split(sse::tests::STREAM, sse::DEFAULT_MAX_FRAME_BYTES).unwrap();
+        let content = [false, true, true, false, false, false];
+        assert_eq!(frames.len(), content.len());
+        frames
+            .into_iter()
+            .zip(content)
+            .map(|(bytes, content)| Frame {
+                status: 200,
+                bytes,
+                content,
+            })
+            .collect()
+    }
+
     /// Recorded traffic for the chat protocol, such that a correct adapter
-    /// passes every contract rule. The one frame is a whole body, which
-    /// commits: the SSE frame kinds arrive with #22.
+    /// passes every contract rule. The frames are the stream two local
+    /// models sent, as issue #22 records it: a role-only frame, a reasoning
+    /// delta, a tool-call delta, a finish reason, the usage chunk and
+    /// `[DONE]`.
     pub fn samples() -> Samples {
         let request = |content: &str| {
             r#"{"model":"qwen","stream":false,"vendor_knob":[1,{"a":null}],"messages":[{"role":"user","content":@@},{"role":"user","content":[{"type":"text","text":"a second message"},{"type":"image_url","image_url":{"url":"data:image/png;base64,QQ=="}}]}],"tools":[{"type":"function","function":{"name":"count","description":"count things"}}]}"#
                 .replace("@@", content)
                 .into_bytes()
-        };
-        let frame = |status: u16, body: &str| Frame {
-            status,
-            bytes: body.as_bytes().to_vec(),
-            content: status != 302,
         };
         Samples {
             route: CHAT,
@@ -869,10 +889,7 @@ mod tests {
                 "a second message".to_string(),
                 "second message".to_string(),
             ],
-            frames: vec![frame(
-                200,
-                r#"{"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}"#,
-            )],
+            frames: recorded_stream(),
             backend: backend(),
             is_own_error: |body| {
                 serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|v| {
@@ -885,6 +902,74 @@ mod tests {
 
     #[test]
     fn the_chat_adapter_passes_every_contract_rule() {
+        let violations = contract::check(&Chat, &samples());
+        assert_eq!(violations, vec![], "{violations:?}");
+    }
+
+    #[test]
+    fn the_recorded_stream_reads_as_the_issue_expects() {
+        let readings: Vec<Reading> = recorded_stream()
+            .iter()
+            .map(|f| Chat.read_frame(f.status, &f.bytes))
+            .collect();
+        assert_eq!(readings, sse::tests::expected(), "{readings:?}");
+        // The kinds, for a log line that names a frame.
+        let kinds: Vec<Kind> = recorded_stream()
+            .iter()
+            .map(|f| sse::kind(&f.bytes))
+            .collect();
+        assert_eq!(
+            kinds.iter().map(Kind::to_string).collect::<Vec<_>>(),
+            [
+                "role_only",
+                "content_delta",
+                "tool_call_delta",
+                "role_only",
+                "usage_chunk",
+                "end"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_contract_rules_catch_a_stream_that_commits_on_a_role_only_frame() {
+        // An adapter that commits on the role-only frames of the recorded
+        // stream breaks the commit rule and is named.
+        struct CommitsEarly;
+        impl ProtocolAdapter for CommitsEarly {
+            fn name(&self) -> &'static str {
+                "chat-early"
+            }
+            fn routes(&self) -> Vec<Route> {
+                Chat.routes()
+            }
+            fn read_request(&self, route: &Route, body: &[u8]) -> Result<Request, SwitchmanError> {
+                Chat.read_request(route, body)
+            }
+            fn read_frame(&self, status: u16, frame: &[u8]) -> Reading {
+                match sse::kind(frame) {
+                    Kind::RoleOnly => Reading::new(Effect::Commit),
+                    _ => Chat.read_frame(status, frame),
+                }
+            }
+            fn read_body(&self, status: u16, body: &[u8]) -> Reading {
+                Chat.read_body(status, body)
+            }
+            fn rewrite(&self, body: &[u8], backend: &Backend) -> Result<Vec<u8>, SwitchmanError> {
+                Chat.rewrite(body, backend)
+            }
+            fn write_error(&self, error: &SwitchmanError) -> Vec<u8> {
+                Chat.write_error(error)
+            }
+        }
+        let violations = contract::check(&CommitsEarly, &samples());
+        assert!(!violations.is_empty(), "{violations:?}");
+        assert!(
+            violations.iter().all(|v| v.adapter == "chat-early"
+                && v.rule == contract::COMMIT_ON_CONTENT
+                && v.detail.contains("commits before any content")),
+            "{violations:?}"
+        );
         assert_eq!(contract::check(&Chat, &samples()), vec![]);
     }
 
