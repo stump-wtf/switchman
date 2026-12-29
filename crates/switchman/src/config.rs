@@ -472,6 +472,13 @@ fn validate_backends(backends: &[Backend]) -> Result<(), Box<figment::Error>> {
                 "api_key and forward_authorization are both set; choose one credential".to_string(),
             ));
         }
+        if let Some(key) = &backend.api_key
+            && reqwest::header::HeaderValue::from_str(&format!("Bearer {}", key.expose())).is_err()
+        {
+            // The transport sends the key as `Bearer <key>`; bytes that
+            // cannot be a header value must fail here, not at request time.
+            return Err(fault("api_key is not a valid header value".to_string()));
+        }
     }
     Ok(())
 }
@@ -818,6 +825,17 @@ mod tests {
         }
         assert_eq!(toml.matches(SECRET_PLACEHOLDER).count(), 2, "{toml}");
         assert_eq!(debug.matches("Secret(<set>)").count(), 2, "{debug}");
+    }
+
+    #[test]
+    fn an_api_key_that_cannot_be_a_header_value_fails_startup() {
+        let text = "[[backends]]\nname = \"gpu-0\"\nurl = \"http://127.0.0.1:8001/v1\"\n\
+                    api_key = \"bad\\nkey\"\nmodels = [{ name = \"qwen\" }]\n";
+        let err = load_text("bad-key.toml", text).unwrap_err().to_string();
+        assert!(
+            err.contains("backends[gpu-0]: api_key is not a valid header value"),
+            "{err}"
+        );
     }
 
     #[test]
