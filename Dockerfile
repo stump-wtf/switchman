@@ -6,19 +6,14 @@
 # an HTTP probe against /healthz from the orchestrator instead.
 #
 # @joestump-agent 12/25/2026 - Added with the metrics and health endpoints.
+# @joestump 12/28/2026 - Build amd64 only; the image is published for amd64.
 
-FROM --platform=$BUILDPLATFORM rust:1.96-alpine AS build
+FROM rust:1.96-alpine AS build
 RUN apk add --no-cache musl git
 WORKDIR /src
-ARG TARGETARCH
-RUN case "${TARGETARCH}" in \
-      amd64) echo x86_64-unknown-linux-musl > /rust-target ;; \
-      arm64) echo aarch64-unknown-linux-musl > /rust-target ;; \
-      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
-    esac
-RUN rustup target add "$(cat /rust-target)"
+RUN rustup target add x86_64-unknown-linux-musl
 COPY . .
-RUN cargo build --release --locked -p switchman --target "$(cat /rust-target)"
+RUN cargo build --release --locked -p switchman --target x86_64-unknown-linux-musl
 
 FROM scratch
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt

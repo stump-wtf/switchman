@@ -100,7 +100,7 @@ pushes to `main` and on pull requests.
   public.
 - The `verify` job is advisory: branch protection does not require it.
 - The `image` job builds and scans the Dockerfile on every run and publishes
-  `latest` and `sha-<commit>` for `linux/amd64` and `linux/arm64` from `main`
+  `latest` and `sha-<commit>` for `linux/amd64` only, from `main`
   only, with the organisation's `REGISTRY_TOKEN`; `make image` stays local.
 - If you change the `Makefile` targets, CI picks them up unchanged; there is
   no separate CI command list to keep in sync.
