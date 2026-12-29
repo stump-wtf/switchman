@@ -22,7 +22,14 @@ intent, not behaviour. `otel.endpoint` is a config setting nothing reads yet.
 - `crates/switchman`: the shell. The binary: `tokio` + `axum` HTTP and SSE,
   classifiers, protocol clients, configuration, tracing. Its files today: the
   CLI (`src/main.rs`), configuration (`src/config.rs`), logging and metrics
-  (`src/observability.rs`) and the axum listener (`src/server.rs`).
+  (`src/observability.rs`) and the axum listener (`src/server.rs`). Not yet
+  wired into the binary: the shared upstream client (`src/upstream.rs`) and
+  the protocol adapters (`src/adapters/`): the traffic half of one trait,
+  the registry that refuses a route claimed twice, and contract tests that
+  take any adapter with recorded traffic. A real adapter calls
+  `adapters::contract::check` with its own samples; `src/adapters/testing.rs`
+  holds a test adapter for an invented protocol and one broken adapter per
+  rule.
 
 Shared dependencies are declared once under `[workspace.dependencies]` in the
 root `Cargo.toml` and pulled in by crates with `crate.workspace = true`.

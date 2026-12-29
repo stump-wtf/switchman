@@ -13,6 +13,11 @@ mod spans;
 // is exercised by its own tests against a real listener.
 #[allow(dead_code)]
 mod upstream;
+// The proxy handler (#23) serves the registered routes and turns the
+// adapters' effects into state machine events; until it lands the module
+// is exercised by its own tests.
+#[allow(dead_code)]
+mod adapters;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
