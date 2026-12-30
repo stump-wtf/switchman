@@ -1244,6 +1244,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_client_that_closes_after_commit_releases_the_reservation() {
+        // `a` sends a role-only frame and a content frame, which commits,
+        // and then holds the stream open: the reservation travels in the
+        // body, and the client hanging up mid-stream must drop it.
+        let (a, b) = pair(
+            vec![Action::Reply(
+                Reply::stream(&[ROLE, CONTENT]).ending(End::HoldOpen),
+            )],
+            vec![good_stream()],
+        )
+        .await;
+        let harness = Harness::start(vec![Box::new(Chat)], chat_config(&a, &b)).await;
+        let response = harness.post("/v1/chat/completions", &body(true), &[]).await;
+        assert_eq!(response.status().as_u16(), 200);
+        let mut response = response;
+        // The held frame and the one that committed arrive together.
+        let first = response.chunk().await.unwrap().unwrap();
+        assert_eq!(&first[..], joined(&[ROLE, CONTENT]).as_slice());
+        assert_eq!(harness.state.in_flight(), vec![1, 0], "committed to a");
+        // The client hangs up mid-stream: the reservation drops with it.
+        drop(response);
+        until("the reservation is released", || {
+            harness.state.in_flight() == vec![0, 0]
+        })
+        .await;
+        assert!(b.requests().is_empty(), "committed to a, never failed over");
+        harness.released().await;
+    }
+
+    #[tokio::test]
     async fn an_attempt_that_exceeds_the_attempt_timeout_fails_over() {
         let (a, b) = pair(vec![Action::HoldOpen], vec![good_stream()]).await;
         let mut config = chat_config(&a, &b);
