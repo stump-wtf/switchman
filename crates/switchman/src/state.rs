@@ -51,6 +51,10 @@ pub struct Shared {
     retries: usize,
     breaker: BreakerSettings,
     spill_in_flight: usize,
+    /// The request headers that can name a session, tried in order. The
+    /// first one a request carries with a usable value names its session.
+    // Governing: SPEC-0001 REQ "Session Pinning"
+    pub session_headers: Vec<String>,
     /// What the core's `least_in_flight` and `static_priority` are asked
     /// for, by the configured name.
     router: Router,
@@ -95,6 +99,7 @@ impl Shared {
                 open_millis: breaker.open_seconds.saturating_mul(1000),
             },
             spill_in_flight: session.spill_in_flight as usize,
+            session_headers: session.headers.clone(),
             router,
             inner: Mutex::new(Inner {
                 in_flight: Vec::new(),

@@ -110,12 +110,18 @@ impl Proxy {
         //
         // Classification and policy are not built yet; when they are they
         // run before this step and never inside it.
+        //
+        // Governing: SPEC-0001 REQ "Session Pinning"
+        //
+        // @joestump-agent 12/30/2026 - The session key is read from the
+        //   configured headers here. The pin table that maps a session to a
+        //   backend lands with #25; until then the key only rides the view.
         let core_view = switchman_core::routing::RequestView {
             model: view.model.clone().unwrap_or_default(),
             stream: view.stream,
             message_count: view.message_count,
             tool_count: view.tool_count,
-            session_key: None,
+            session_key: session_key(&headers, &self.state.session_headers),
             estimated_prompt_tokens: view.estimated_prompt_tokens,
         };
         let routed = self.state.route(&core_view, crate::state::now_millis());
@@ -719,6 +725,27 @@ fn committed_yet(events: &[Event]) -> bool {
     events.contains(&Event::Commit)
 }
 
+/// The session a request names, read from the headers that can name one.
+/// The configured header names are tried in order; the first the request
+/// carries with a usable value names its session. A value that is missing,
+/// empty, or longer than 256 bytes leaves the request without a session.
+/// The raw value is the pin key's session half; the pin table that turns a
+/// session into a backend lands with #25, so this only feeds the view for
+/// now.
+// Governing: SPEC-0001 REQ "Session Pinning"
+fn session_key(headers: &HeaderMap, names: &[String]) -> Option<String> {
+    for name in names {
+        let Some(value) = headers.get(name.as_str()) else {
+            continue;
+        };
+        if value.is_empty() || value.len() > 256 {
+            continue;
+        }
+        return Some(String::from_utf8_lossy(value.as_bytes()).into_owned());
+    }
+    None
+}
+
 /// What one attempt takes with it.
 struct Attempt {
     backend: Backend,
@@ -989,7 +1016,7 @@ impl Dispatch for Proxy {
 
 #[cfg(test)]
 mod tests {
-    use super::path_for;
+    use super::{path_for, session_key};
     use crate::adapters::chat::Chat;
     use crate::adapters::testing::NotRepeatable;
     use crate::testing::{Action, BackendServer, End, Harness, Reply, WAIT, config as test_config};
@@ -1820,5 +1847,34 @@ mod tests {
             "committed on sending: never sent to another backend"
         );
         harness.released().await;
+    }
+
+    #[test]
+    fn the_session_key_is_the_first_configured_header_with_a_usable_value() {
+        use axum::http::HeaderMap;
+        let mut headers = HeaderMap::new();
+        headers.insert("x-conversation", "".parse().unwrap());
+        headers.insert("x-session-id", "s1".parse().unwrap());
+        headers.insert("x-user", "u1".parse().unwrap());
+        let names = vec![
+            "x-conversation".to_string(),
+            "x-session-id".to_string(),
+            "x-user".to_string(),
+        ];
+        // The empty value is skipped; the next header with a value names
+        // the session, and later headers never get a look.
+        assert_eq!(session_key(&headers, &names).as_deref(), Some("s1"));
+        // A missing header is skipped too.
+        let names = vec!["x-missing".to_string(), "x-user".to_string()];
+        assert_eq!(session_key(&headers, &names).as_deref(), Some("u1"));
+        // A value longer than 256 bytes leaves the request without a
+        // session.
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", "x".repeat(257).parse().unwrap());
+        let names = vec!["x-session-id".to_string()];
+        assert_eq!(session_key(&headers, &names), None);
+        // No configured header carried means no session.
+        let headers = HeaderMap::new();
+        assert_eq!(session_key(&headers, &names), None);
     }
 }
