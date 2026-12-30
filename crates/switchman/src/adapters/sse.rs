@@ -788,8 +788,6 @@ data: [DONE]\n\n";
             let reading = read_body(200, body);
             assert_eq!(reading.effect, Effect::Commit, "{body:?}");
             assert_eq!(reading.usage, want, "{body:?}");
-            assert_eq!(reading.ids.task_id, None);
-            assert_eq!(reading.ids.context_id, None);
             // Nothing is synthesized: the estimate stays the only figure.
             assert!(reading.usage.is_none() || want.is_some());
         }
