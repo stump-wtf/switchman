@@ -444,7 +444,8 @@ impl Proxy {
     }
 
     /// An answer that is not streamed: the first body byte commits, and
-    /// the rest of the body passes through.
+    /// the body is read whole so the usage at its end is not missed when a
+    /// backend splits one JSON object across chunks.
     // Governing: SPEC-0001 REQ "Commit on First Content"; SPEC-0005 REQ "State Machine Events"
     async fn whole(
         &self,
@@ -469,15 +470,32 @@ impl Proxy {
                 events,
             });
         };
-        // The adapter reads only the usage of a successful body; the first
-        // byte commits whatever it says.
-        let _ = adapter.read_body(status, &first);
+        // The first byte commits the attempt.
         events.push(Event::Commit);
+        // A not-streamed body is one JSON object whose usage sits at the
+        // end, so the whole of it is assembled here; a backend that splits
+        // the object across chunks would otherwise hide the usage in a
+        // later chunk that the first read never saw.
+        let mut body = first;
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+                Ok(None) => break,
+                Err(error) => {
+                    return Err(AttemptFailure {
+                        reason: Reason::from_upstream(&error),
+                        sent: committed_yet(&events),
+                    });
+                }
+            }
+        }
+        // The adapter reads only the usage of a successful body.
+        let _ = adapter.read_body(status, &body);
         Ok(Handed {
             status,
             headers: response.headers().clone(),
-            first,
-            rest: Some((response, false)),
+            first: body,
+            rest: None,
             after: Vec::new(),
             splitter: None,
             events,
@@ -1198,6 +1216,40 @@ mod tests {
         }
         assert_eq!(a.requests().len(), 2);
         assert!(b.requests().is_empty(), "the answer committed to a");
+        harness.released().await;
+    }
+
+    #[tokio::test]
+    async fn a_not_streamed_body_split_across_chunks_reaches_the_client_whole() {
+        // One JSON object delivered as three HTTP chunks: the first byte
+        // commits, and the rest of the object rides to the client digit
+        // for digit, so the usage at its end is not lost behind a chunk
+        // boundary.
+        let whole = b"{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Hi\"}}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}";
+        let split = whole.len() / 3;
+        let (a, b) = pair(
+            vec![Action::Reply(Reply {
+                status: 200,
+                headers: Vec::new(),
+                chunks: vec![
+                    (std::time::Duration::ZERO, whole[..split].to_vec()),
+                    (std::time::Duration::ZERO, whole[split..2 * split].to_vec()),
+                    (std::time::Duration::ZERO, whole[2 * split..].to_vec()),
+                ],
+                end: End::Close,
+                pause: std::time::Duration::ZERO,
+            })],
+            vec![good_stream()],
+        )
+        .await;
+        let harness = Harness::start(vec![Box::new(Chat)], chat_config(&a, &b)).await;
+        let response = harness
+            .post("/v1/chat/completions", &body(false), &[])
+            .await;
+        assert_eq!(response.status().as_u16(), 200);
+        let got = bytes_of(response).await;
+        assert_eq!(got, whole.as_slice());
+        assert!(b.requests().is_empty(), "committed to a");
         harness.released().await;
     }
 
