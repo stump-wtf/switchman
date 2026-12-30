@@ -16,6 +16,8 @@
 //   from the house serving pattern (header timeout, drain deadline), the
 //   security headers, and `ProxyNotBuilt`, the answer until proxying lands
 //   in #23.
+// @review-agent 12/30/2026 - `bears_token` refuses an empty configured
+//   token instead of comparing two empty strings and accepting `Bearer `.
 
 use std::{
     collections::HashMap,
@@ -307,6 +309,12 @@ fn refused(
 /// about how much of a wrong token was right. Nothing here is logged.
 // Governing: SPEC-0001 REQ "Authentication"
 fn bears_token(headers: &HeaderMap, token: &str) -> bool {
+    // An empty configured token authenticates nobody: `Bearer ` presents no
+    // credential, and comparing two empty strings would accept it. Config
+    // reads an empty token as unset, so this is the second barrier.
+    if token.is_empty() {
+        return false;
+    }
     let Some(value) = headers.get(header::AUTHORIZATION) else {
         return false;
     };
@@ -937,6 +945,15 @@ mod tests {
             assert!(!bears_token(&headers, TOKEN), "{wrong:?}");
         }
         assert!(!bears_token(&HeaderMap::new(), TOKEN));
+    }
+
+    #[test]
+    fn an_empty_configured_token_authenticates_nobody() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer "));
+        assert!(!bears_token(&headers, ""));
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer"));
+        assert!(!bears_token(&headers, ""));
     }
 
     #[test]
