@@ -445,7 +445,9 @@ impl Proxy {
 
     /// An answer that is not streamed: the first body byte commits, and
     /// the body is read whole so the usage at its end is not missed when a
-    /// backend splits one JSON object across chunks.
+    /// backend splits one JSON object across chunks. A body that breaks
+    /// after the commit ends with the bytes received, like a committed
+    /// stream, and never with a terminal error of switchman's own.
     // Governing: SPEC-0001 REQ "Commit on First Content"; SPEC-0005 REQ "State Machine Events"
     async fn whole(
         &self,
@@ -477,20 +479,30 @@ impl Proxy {
         // the object across chunks would otherwise hide the usage in a
         // later chunk that the first read never saw.
         let mut body = first;
+        let mut broke = None;
         loop {
             match response.chunk().await {
                 Ok(Some(chunk)) => body.extend_from_slice(&chunk),
                 Ok(None) => break,
                 Err(error) => {
-                    return Err(AttemptFailure {
-                        reason: Reason::from_upstream(&error),
-                        sent: committed_yet(&events),
-                    });
+                    // The commit already happened, so there is no failing
+                    // over and no error of switchman's own to write. What
+                    // the backend sent so far goes to the client and the
+                    // body ends there, as a committed stream does.
+                    broke = Some(error);
+                    break;
                 }
             }
         }
-        // The adapter reads only the usage of a successful body.
-        let _ = adapter.read_body(status, &body);
+        if let Some(error) = &broke {
+            tracing::debug!(
+                reason = Reason::from_upstream(error).text(),
+                "not-streamed body broke after commit"
+            );
+        } else {
+            // The adapter reads only the usage of a successful body.
+            let _ = adapter.read_body(status, &body);
+        }
         Ok(Handed {
             status,
             headers: response.headers().clone(),
@@ -1249,6 +1261,39 @@ mod tests {
         assert_eq!(response.status().as_u16(), 200);
         let got = bytes_of(response).await;
         assert_eq!(got, whole.as_slice());
+        assert!(b.requests().is_empty(), "committed to a");
+        harness.released().await;
+    }
+
+    #[tokio::test]
+    async fn a_not_streamed_body_that_breaks_after_it_committed_reaches_the_client_as_it_began() {
+        // The first byte commits, and then the backend resets. What the
+        // client is owed is the committed backend's answer: its status, its
+        // headers, and the bytes it sent — not an error document switchman
+        // writes after the commit.
+        let part = b"{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Hi\"}}]";
+        let (a, b) = pair(
+            vec![Action::Reply(Reply {
+                status: 200,
+                headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+                chunks: vec![(std::time::Duration::ZERO, part.to_vec())],
+                end: End::Reset,
+                pause: std::time::Duration::from_millis(300),
+            })],
+            vec![good_stream()],
+        )
+        .await;
+        let harness = Harness::start(vec![Box::new(Chat)], chat_config(&a, &b)).await;
+        let response = harness
+            .post("/v1/chat/completions", &body(false), &[])
+            .await;
+        assert_eq!(response.status().as_u16(), 200, "committed to a");
+        let got = bytes_of(response).await;
+        assert_eq!(got, part.as_slice());
+        assert!(
+            !got.starts_with(b"{\"error\""),
+            "no fabricated error: {got:?}"
+        );
         assert!(b.requests().is_empty(), "committed to a");
         harness.released().await;
     }
