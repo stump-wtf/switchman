@@ -1087,16 +1087,32 @@ mod tests {
     async fn a_503_answer_fails_over_to_the_next_candidate() {
         let (a, b) = pair(
             vec![Action::Reply(Reply::new(503, OVERLOADED))],
-            vec![good_stream()],
+            vec![
+                good_stream(),
+                Action::Reply(Reply::new(
+                    200,
+                    b"{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Hi\"}}],\"usage\":{\"prompt_tokens\":3}}",
+                )),
+            ],
         )
         .await;
         let harness = Harness::start(vec![Box::new(Chat)], chat_config(&a, &b)).await;
+        // Streamed first: the whole script of `b` serves the first request.
         let response = harness.post("/v1/chat/completions", &body(true), &[]).await;
         assert_eq!(response.status().as_u16(), 200);
         let got = bytes_of(response).await;
         assert_eq!(got, joined(&[ROLE, CONTENT, DONE]));
-        assert_eq!(a.requests().len(), 1);
-        assert_eq!(b.requests().len(), 1);
+        // Then not streamed: `b`'s last action repeats, a whole body.
+        let response = harness
+            .post("/v1/chat/completions", &body(false), &[])
+            .await;
+        assert_eq!(response.status().as_u16(), 200);
+        let got = bytes_of(response).await;
+        assert!(got.starts_with(
+            b"{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Hi\"}}]"
+        ));
+        assert_eq!(a.requests().len(), 2);
+        assert_eq!(b.requests().len(), 2);
         harness.released().await;
     }
 
