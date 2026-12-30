@@ -1,7 +1,7 @@
 ---
 status: draft
 date: 2026-12-25
-implements: [ADR-0003, ADR-0010]
+implements: [ADR-0003]
 ---
 
 # SPEC-0006: Configuration
@@ -9,7 +9,6 @@ implements: [ADR-0003, ADR-0010]
 ## Graph Edges
 
 - **Implements:** [ADR-0003](../../../adrs/ADR-0003-layered-12-factor-configuration.md) — layered 12-factor configuration with clap and figment
-- **Implements:** [ADR-0010](../../../adrs/ADR-0010-agentgateway-behind-switchman-before-takeover.md) — put agentgateway behind switchman for A2A before taking it over
 
 ## Overview
 
@@ -214,11 +213,9 @@ A backend MUST be configured as one `[[backends]]` table with these keys:
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `name` | string | required | Unique among the backends. The order of the tables is the static priority order |
-| `url` | string | required | Base URL of the backend. For a chat backend `/chat/completions` is appended |
+| `url` | string | required | Base URL of the backend; `/chat/completions` is appended |
 | `api_key` | string, secret | unset | The backend's own key, sent to the backend in place of the client's token |
-| `models` | array of tables | required | The models the backend serves. A chat backend without models fails startup; an A2A backend named by `agent` needs none |
-| `agent` | string | unset | The A2A agent this backend serves, and the `{agent}` of its `/a2a/{agent}` route. Unset means a chat backend ([ADR-0010](../../../adrs/ADR-0010-agentgateway-behind-switchman-before-takeover.md)) |
-| `forward_authorization` | boolean | `false` | Forward the client's `Authorization` header to the backend instead of an `api_key`. Allowed only with `agent`, and not with `api_key` |
+| `models` | array of tables | required | The models the backend serves. A backend without models fails startup |
 
 Each entry of `models` has `name`, the model as clients name it (required); `upstream`, the name the backend knows it by (defaults to `name`); and `context_length`, optional.
 
@@ -229,17 +226,9 @@ url = "http://127.0.0.1:8001/v1"    # "/chat/completions" is appended
 api_key = "..."                     # optional, secret, masked like auth.token
 models = [{ name = "qwen", upstream = "qwen-35b", context_length = 131072 }]
 # `upstream` defaults to `name`; `context_length` is optional
-
-[[backends]]
-name = "research"                         # an A2A agent through agentgateway
-url = "https://a2a.stump.rocks/agents/kagent/research"  # the gateway at its <namespace>/<name> path, not the agent's own service
-agent = "research"                         # serves /a2a/research
-forward_authorization = true               # the gateway checks the caller's token
 ```
 
-Startup MUST fail on a duplicate backend name, a `url` that is not a valid URL, a chat backend without `models`, `forward_authorization` on a backend without `agent`, or `api_key` and `forward_authorization` on one backend, naming the backend and the fault. An empty `[[backends]]` list MUST be accepted. `api_key` is a secret and MUST be masked like `auth.token`: `--check-config` shows whether it is set and prints a placeholder, and no error, log line or span MAY contain the value.
-
-How an MCP server names itself in a backend is not decided yet; see the Open Questions of [design.md](design.md). An A2A agent is named by `agent`.
+Startup MUST fail on a duplicate backend name, a `url` that is not a valid URL, or a backend without `models`, naming the backend and the fault. An empty `[[backends]]` list MUST be accepted. `api_key` is a secret and MUST be masked like `auth.token`: `--check-config` shows whether it is set and prints a placeholder, and no error, log line or span MAY contain the value.
 
 #### Scenario: Duplicate name
 
@@ -253,17 +242,7 @@ How an MCP server names itself in a backend is not decided yet; see the Open Que
 
 #### Scenario: Backend without models
 
-- **WHEN** a chat backend has no `models`
-- **THEN** startup fails with an error that names the backend
-
-#### Scenario: Forwarded authorization without an agent
-
-- **WHEN** a backend sets `forward_authorization = true` and no `agent`
-- **THEN** startup fails with an error that names the backend
-
-#### Scenario: Both credentials
-
-- **WHEN** a backend sets `api_key` and `forward_authorization = true`
+- **WHEN** a backend has no `models`
 - **THEN** startup fails with an error that names the backend
 
 #### Scenario: No backends

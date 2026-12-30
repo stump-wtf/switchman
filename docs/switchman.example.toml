@@ -3,6 +3,7 @@
 # with no file at all.
 #
 # @joestump 12/28/2026 - Added with the proxy's configuration keys.
+# @joestump-agent 12/29/2026 - Removed the non-chat backend example: every backend is a chat model server.
 
 listen = "127.0.0.1:8080"
 
@@ -47,10 +48,3 @@ models = [{ name = "qwen4-35b-a3b", upstream = "qwen4-35b-a3b", context_length =
 name = "gpu-1"
 url = "http://127.0.0.1:8002/v1"
 models = [{ name = "qwen4-35b-a3b", context_length = 131072 }]
-
-# An A2A agent through agentgateway, which checks the caller's own token.
-[[backends]]
-name = "research"
-url = "https://a2a.stump.rocks/agents/kagent/research"
-agent = "research"                  # serves /a2a/research
-forward_authorization = true

@@ -19,7 +19,7 @@ message. Where is the line, and what may happen on each side of it?
 
 * A response the client received must be one backend's response, unmodified.
 * Duplicate tool calls or a truncated prefix are worse than a visible error.
-* A message to an agent or a call to a tool must not run twice because switchman tried
+* A request that is not safe to repeat must not run twice because switchman tried
   again.
 * Local backends fail often enough (model loading, OOM) that failover before any
   output is essential.
@@ -76,7 +76,7 @@ causes, and whichever comes first commits:
 | Cause | When | Why no other backend may follow |
 |---|---|---|
 | Content | The first content or tool-call delta arrives, or the first body byte of a successful response that is not streamed | The client must get one backend's response |
-| Answer | The backend answers with an error of its own, such as a JSON-RPC error that rejects the request | The request has been answered |
+| Answer | The backend answers with an error of its own, such as a `400` that rejects an invalid request | The request has been answered |
 | Sending | switchman starts to send a request that is not safe to repeat | The backend may already act on it |
 
 The core sees all three as one event, `Commit`. States, transitions and proofs do not depend
@@ -97,11 +97,15 @@ candidates can still return an HTTP error status.
 
 ### Requests that are not safe to repeat
 
-A chat completion can run twice without harm. An A2A message or an MCP tool call cannot:
-when the connection breaks, the backend may already have done the work. For such a request
-switchman commits when it starts to send on an established connection. A backend that
-cannot be connected to is still passed over. Every later failure goes to the client, which
-alone can decide whether to try again.
+A chat completion is safe to repeat: the model only produces text, and the tools a
+request defines are run by the client, so sending it twice has no effect beyond the
+response. The chat adapter therefore marks every request as safe to repeat (ADR-0008),
+and chat commits on content or on the backend's own error answer, never on sending.
+
+Commit on sending exists for a request that an adapter marks as not safe to repeat.
+For such a request switchman commits when it starts to send on an established
+connection. A backend that cannot be connected to is still passed over. Every later
+failure goes to the client, which alone can decide whether to try again.
 
 ### Consequences
 
@@ -111,8 +115,6 @@ alone can decide whether to try again.
   of a transparent retry.
 * Bad, because the client sees no bytes, not even keepalives, until the first
   content delta. Its idle timeout has to cover model loading and a long prefill.
-* Bad, because an agent or tool server that accepts the connection and then fails is not
-  failed over, even if it did nothing.
 * Neutral, because role and keepalive frames are still parsed; the protocol
   adapter must classify frames (ADR-0008).
 
