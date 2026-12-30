@@ -33,7 +33,7 @@ use axum::{
     Router,
     body::{Body, to_bytes},
     extract::{Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, Uri, Version, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
     routing::any,
@@ -437,10 +437,6 @@ pub async fn serve(
     }
     Ok(())
 }
-
-/// Unused today; kept out of the way so the unused-import lint stays quiet.
-#[allow(dead_code)]
-fn unused(_: Method, _: Version, _: Uri) {}
 
 #[cfg(test)]
 mod tests {
