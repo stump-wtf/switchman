@@ -3,24 +3,28 @@
 //!
 //! @joestump 12/28/2026 - Starts the span exporter with logging and
 //!   flushes it before exit, so in-flight traces leave before the process does.
+//! @joestump 12/29/2026 - Refuses a non-loopback bind without a token before
+//!   listening, mounts the adapters' routes behind the transport's controls
+//!   and serves through the shared accept loop (#20).
 
 mod config;
 mod observability;
 mod server;
 #[path = "tracing.rs"]
 mod spans;
+mod transport;
 // The proxy handler (#23) drives this client; until it lands the module
 // is exercised by its own tests against a real listener.
 #[allow(dead_code)]
 mod upstream;
-// The proxy handler (#23) serves the registered routes and turns the
-// adapters' effects into state machine events; until it lands the module
-// is exercised by its own tests.
+// The registry mounts the adapters' routes in the transport; the response
+// effects half is read by the proxy handler (#23) alone.
 #[allow(dead_code)]
 mod adapters;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::Parser;
 use tokio::signal::unix::{SignalKind, signal};
@@ -58,6 +62,19 @@ fn main() -> ExitCode {
             }
         }
         return ExitCode::SUCCESS;
+    }
+    // Governing: SPEC-0001 REQ "Authentication"
+    //
+    // Checked here and not in `config::validate`, so `--check-config` still
+    // prints such a configuration: the rule belongs to the server, which is
+    // the thing that would otherwise serve an open endpoint to a network.
+    if config.auth.token.is_none() && !config::listen_is_loopback(&config.listen) {
+        eprintln!(
+            "switchman: refusing to serve: listen `{}` is not a loopback address and no \
+             auth.token is set; set auth.token or bind a loopback address",
+            config.listen
+        );
+        return ExitCode::FAILURE;
     }
 
     let spans = match observability::init_logging(&config.log.level, &config.otel) {
@@ -110,21 +127,36 @@ async fn serve(
     if let Some(handle) = &metrics {
         observability::spawn_upkeep(handle.clone());
     }
+    // No protocol adapter is compiled in yet: the chat adapter lands with
+    // #21. The controls are in place for every route one will declare, and
+    // until the proxy handler of #23 exists, a request that passes them is
+    // answered `501 proxy_not_built` in its adapter's own format.
+    let registry = adapters::Registry::new(Vec::new()).expect("no adapters cannot conflict");
+    let settings = transport::Settings::new(
+        config
+            .auth
+            .token
+            .as_ref()
+            .map(|token| token.expose().to_string()),
+        config.limits.request_body_bytes,
+        config.limits.in_flight,
+    );
+    let router = server::router(
+        &config.metrics.path,
+        metrics,
+        transport::routes(&registry, settings, Arc::new(transport::ProxyNotBuilt)),
+    );
     let listener = tokio::net::TcpListener::bind(&config.listen).await?;
     info!(listen = %listener.local_addr()?.to_string(), "listening");
-    axum::serve(
-        listener,
-        server::router(&config.metrics.path, metrics).into_make_service(),
-    )
-    .with_graceful_shutdown(async {
+    let stopping = async {
         match shutdown().await {
             Ok(signal) => info!(signal, "shutting down"),
             Err(err) => {
                 tracing::error!(error = %err, "cannot listen for shutdown signals; exiting")
             }
         }
-    })
-    .await
+    };
+    transport::serve(listener, router, stopping).await
 }
 
 /// Resolves with the name of the first shutdown signal to arrive, SIGINT or

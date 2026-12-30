@@ -10,9 +10,12 @@ This file covers only what is specific to switchman. Project-wide agent rules
 
 **Status: pre-alpha.** What exists: layered configuration, a Verus-proved
 failover state machine in the core, and a binary that serves health, readiness
-and a Prometheus scrape with JSON logs. The proxy, CEL policy, classification
-and OpenTelemetry export are unbuilt; the README's "What it will do" list is
-intent, not behaviour. `otel.endpoint` is a config setting nothing reads yet.
+and a Prometheus scrape with JSON logs, behind an accept loop that speaks
+HTTP/1.1 and HTTP/2 and applies the inbound controls to every route an
+adapter declares (the chat adapter's request half is compiled in, and the
+binary registers no adapter yet). The proxy, CEL policy,
+classification and OpenTelemetry export are unbuilt; the README's "What it
+will do" list is intent, not behaviour. `otel.endpoint` is a config setting nothing reads yet.
 
 ## Crate map
 
@@ -22,11 +25,17 @@ intent, not behaviour. `otel.endpoint` is a config setting nothing reads yet.
 - `crates/switchman`: the shell. The binary: `tokio` + `axum` HTTP and SSE,
   classifiers, the chat protocol client, configuration, tracing. Its files today: the
   CLI (`src/main.rs`), configuration (`src/config.rs`), logging and metrics
-  (`src/observability.rs`) and the axum listener (`src/server.rs`). Not yet
-  wired into the binary: the shared upstream client (`src/upstream.rs`) and
-  the protocol adapters (`src/adapters/`): the traffic half of one trait,
+  (`src/observability.rs`), the router (`src/server.rs`) and the inbound half
+  of the shared transport (`src/transport.rs`): the accept loop with its
+  header timeout and drain, the token, `Origin`, body limit and in-flight
+  controls on the adapters' routes, the security headers, and the `Dispatch`
+  the proxy handler will implement. Not yet
+  wired into the binary: the shared upstream client (`src/upstream.rs`).
+  The protocol adapters (`src/adapters/`) hold the traffic half of one trait,
   the registry that refuses a route claimed twice, and contract tests that
-  take any adapter with recorded traffic. A real adapter calls
+  take any adapter with recorded traffic; the binary registers none yet and
+  answers a request that passes the controls with `501 proxy_not_built`.
+  A real adapter calls
   `adapters::contract::check` with its own samples; `src/adapters/testing.rs`
   holds a test adapter for an invented protocol and one broken adapter per
   rule.
@@ -194,6 +203,9 @@ the config path.
   about the process rather than a function: the `--check-config` exit codes
   and streams, and shutdown on SIGINT or SIGTERM. A test that needs the server
   serving binds it to port 0 and reads the address from its `listening` line.
+  The transport's own tests (`src/transport.rs`) start `transport::serve` on
+  port 0 in-process instead, with the invented adapter and a test `Dispatch`,
+  and talk to it with `reqwest` over HTTP/1.1 and over HTTP/2 prior knowledge.
 - The process environment is global to the test binary, so tests that read or
   write `SWITCHMAN_*` take the module-level `ENV` mutex and carry a `SAFETY`
   comment on each `unsafe` env call. Follow that pattern for any new

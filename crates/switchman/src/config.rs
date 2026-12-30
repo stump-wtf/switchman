@@ -20,9 +20,15 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 //   routing, breaker, session, backends, otel.enabled, and the Secret type.
 // @joestump 12/28/2026 - Added otel.span_filter, validated like log.level so
 //   a filter that does not parse fails under --check-config.
+// @joestump 12/29/2026 - Added `listen_is_loopback`, the test the server
+//   runs before listening: without a token only a loopback bind may serve.
 // @review-agent 12/28/2026 - Secret now reads a float too, because figment
 //   hands an environment value with a decimal point to the deserializer as
 //   an f64.
+// @review-agent 12/30/2026 - An empty `auth.token`, from an environment
+//   variable set to nothing or `token = ""`, is read as no token; left as a
+//   set secret of no characters it skipped the loopback bind rule and let
+//   `Authorization: Bearer ` through.
 
 /// Where the router listens, and everything it routes with.
 // Governing: ADR-0003, SPEC-0006 REQ "File Format and Initial Keys"
@@ -375,10 +381,49 @@ pub fn load(config_path: Option<&Path>) -> Result<Config, Box<figment::Error>> {
         .and_then(validate)
 }
 
+/// Whether `listen` names a loopback address. The server refuses a tokenless
+/// configuration that binds anything else (SPEC-0001 "Authentication"); the
+/// check lives there and not in `validate`, so `--check-config` still prints
+/// such a configuration. `localhost` counts, since `TcpListener::bind` takes
+/// it; anything that is neither parses as refused.
+// Governing: SPEC-0001 REQ "Authentication"
+pub fn listen_is_loopback(listen: &str) -> bool {
+    let text = listen.trim();
+    if let Ok(address) = text.parse::<std::net::SocketAddr>() {
+        return address.ip().is_loopback();
+    }
+    if let Ok(address) = text.parse::<std::net::IpAddr>() {
+        return address.is_loopback();
+    }
+    // A name with a port, such as `localhost:8080`. An IPv6 literal never
+    // reaches here: it parsed above, with or without its port.
+    let host = text
+        .rsplit_once(':')
+        .filter(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(text, |(host, _)| host);
+    host.eq_ignore_ascii_case("localhost")
+}
+
 /// Rejects settings that parse but cannot be used, so they fail at startup
 /// rather than at the first request. Every message names its key or backend.
-fn validate(config: Config) -> Result<Config, Box<figment::Error>> {
+fn validate(mut config: Config) -> Result<Config, Box<figment::Error>> {
     let at = |key: &str, reason: String| Box::new(figment::Error::from(format!("{key}: {reason}")));
+    // An empty token is no token. `SWITCHMAN_AUTH__TOKEN=` in an environment
+    // file, or `token = ""` in a TOML file, reads as a set secret of no
+    // characters, and that would both let the server bind a non-loopback
+    // address (the rule of SPEC-0001 fires only when no token is configured)
+    // and authenticate whoever sends `Authorization: Bearer `. Read as unset,
+    // it takes the path an unset token takes: the server may only bind a
+    // loopback address, and no request is asked for an empty credential.
+    // Governing: SPEC-0001 REQ "Authentication"
+    if config
+        .auth
+        .token
+        .as_ref()
+        .is_some_and(|token| token.expose().is_empty())
+    {
+        config.auth.token = None;
+    }
     if config.log.level.parse::<tracing::Level>().is_err() {
         return Err(at(
             "log.level",
@@ -806,6 +851,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_empty_token_reads_as_no_token() {
+        // An environment file sets `SWITCHMAN_AUTH__TOKEN=` to clear the
+        // token, and a TOML file can carry `token = ""`; neither is a
+        // credential, so both must leave the proxy tokenless.
+        assert_eq!(
+            load_with_env("SWITCHMAN_AUTH__TOKEN", "123456789012345678901")
+                .expect("a token resolves")
+                .auth
+                .token,
+            Some(Secret("123456789012345678901".to_string()))
+        );
+        let config = load_with_env("SWITCHMAN_AUTH__TOKEN", "").expect("empty resolves");
+        assert_eq!(config.auth.token, None);
+        let config = load_text("empty-token.toml", "[auth]\ntoken = \"\"\n")
+            .expect("an empty token file resolves");
+        assert_eq!(config.auth.token, None);
+        // A token of spaces is still a token: it refuses every client that
+        // cannot present it rather than opening the route. (figment trims an
+        // environment value, so only a file can carry one.)
+        let config =
+            load_text("space-token.toml", "[auth]\ntoken = \" \"\n").expect("a space resolves");
+        assert_eq!(config.auth.token, Some(Secret(" ".to_string())));
+    }
+
+    #[test]
     fn a_token_of_digits_is_kept_as_the_string() {
         let config = load_with_env("SWITCHMAN_AUTH__TOKEN", "123456789012345678901")
             .expect("digits resolve");
@@ -977,6 +1047,29 @@ pub(crate) mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("session.headers"), "{err}");
+    }
+
+    #[test]
+    fn only_a_loopback_bind_counts_as_loopback() {
+        for listen in [
+            "127.0.0.1:8080",
+            "127.9.9.9:0",
+            "[::1]:8080",
+            "::1",
+            "localhost:8080",
+            "LOCALHOST:1",
+        ] {
+            assert!(listen_is_loopback(listen), "{listen}");
+        }
+        for listen in [
+            "0.0.0.0:8080",
+            "[::]:8080",
+            "192.168.1.2:8080",
+            "::",
+            "example.com:80",
+        ] {
+            assert!(!listen_is_loopback(listen), "{listen}");
+        }
     }
 
     #[test]

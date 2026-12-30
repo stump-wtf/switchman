@@ -15,6 +15,9 @@
 //   (`adapters/chat.rs`), the request view's role census and tool names, and
 //   `TopFields`, the one read of a body's top level that keeps every field's
 //   exact text and refuses a key read twice.
+// @joestump 12/29/2026 - Adapters are held in an `Arc` and `get` hands one
+//   out, so the transport can name the adapter that serves a request across
+//   the await points of the proxy handler (#20).
 // @joestump 12/29/2026 - Added for issue #22: `adapters/sse.rs`, the SSE
 //   frame splitter and the classifier that gives each frame its effect.
 
@@ -26,6 +29,7 @@ pub mod testing;
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
 use serde_json::value::RawValue;
 
@@ -382,7 +386,7 @@ impl std::error::Error for RegistryError {}
 /// and no more: a sample body could be anything.
 // Governing: ADR-0008, SPEC-0005 REQ "Protocol Adapter Framework"
 pub struct Registry {
-    adapters: Vec<Box<dyn ProtocolAdapter>>,
+    adapters: Vec<Arc<dyn ProtocolAdapter>>,
     routes: HashMap<Route, usize>,
 }
 
@@ -398,6 +402,7 @@ impl fmt::Debug for Registry {
 impl Registry {
     /// Registers the adapters.
     pub fn new(adapters: Vec<Box<dyn ProtocolAdapter>>) -> Result<Self, RegistryError> {
+        let adapters: Vec<Arc<dyn ProtocolAdapter>> = adapters.into_iter().map(Arc::from).collect();
         let mut routes: HashMap<Route, usize> = HashMap::new();
         let mut names: HashMap<&'static str, usize> = HashMap::new();
         for (index, adapter) in adapters.iter().enumerate() {
@@ -420,11 +425,11 @@ impl Registry {
     }
 
     /// The adapter that serves a method and path, `None` for a `404`.
-    pub fn get(&self, method: Method, path: &str) -> Option<&dyn ProtocolAdapter> {
+    pub fn get(&self, method: Method, path: &str) -> Option<Arc<dyn ProtocolAdapter>> {
         self.routes
             .iter()
             .find(|(route, _)| route.method == method && route.path == path)
-            .map(|(_, index)| self.adapters[*index].as_ref())
+            .map(|(_, index)| self.adapters[*index].clone())
     }
 
     /// Runs the contract tests on every registered adapter, with the
