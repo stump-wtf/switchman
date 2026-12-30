@@ -348,6 +348,8 @@ impl Proxy {
                     headers: response.headers().clone(),
                     first: body,
                     rest: None,
+                    after: Vec::new(),
+                    splitter: None,
                     events,
                 })
             }
@@ -364,6 +366,8 @@ impl Proxy {
                     headers: response.headers().clone(),
                     first: body,
                     rest: None,
+                    after: Vec::new(),
+                    splitter: None,
                     events,
                 })
             }
@@ -396,13 +400,24 @@ impl Proxy {
                 reason: Reason::FrameTooLarge,
                 sent: committed_yet(&events),
             })?;
-            for frame in frames {
+            for index in 0..frames.len() {
+                let frame = frames[index].clone();
                 let reading = adapter.read_frame(status, &frame);
                 if reading.effect == Effect::Neutral {
                     held.extend_from_slice(&frame);
                     continue;
                 }
-                return self.on_reading(reading, response, status, held, frame, &mut events);
+                let after = frames[index + 1..].to_vec();
+                return self.on_reading(
+                    reading,
+                    response,
+                    status,
+                    held,
+                    frame,
+                    after,
+                    splitter,
+                    &mut events,
+                );
             }
             if eof {
                 // The upstream finished the response without a frame that
@@ -415,6 +430,8 @@ impl Proxy {
                     first: held,
                     rest: None,
                     events,
+                    after: Vec::new(),
+                    splitter: None,
                 });
             }
         }
@@ -441,6 +458,8 @@ impl Proxy {
                 headers: response.headers().clone(),
                 first: Vec::new(),
                 rest: None,
+                after: Vec::new(),
+                splitter: None,
                 events,
             });
         };
@@ -453,6 +472,8 @@ impl Proxy {
             headers: response.headers().clone(),
             first,
             rest: Some((response, false)),
+            after: Vec::new(),
+            splitter: None,
             events,
         })
     }
@@ -460,8 +481,11 @@ impl Proxy {
     /// Maps one frame's reading to the state machine events, as SPEC-0005
     /// "State Machine Events" fixes them: commit on effect, `answer` is
     /// commit then completed, `end` is completed, `fail` is an upstream
-    /// error before commit.
+    /// error before commit. The frames that came after the reading frame
+    /// and the splitter reading the stream travel with the handover so the
+    /// tail can forward them and carry on splitting.
     // Governing: SPEC-0005 REQ "State Machine Events"
+    #[allow(clippy::too_many_arguments)]
     fn on_reading(
         &self,
         reading: Reading,
@@ -469,6 +493,8 @@ impl Proxy {
         status: u16,
         mut held: Vec<u8>,
         frame: Vec<u8>,
+        after: Vec<Vec<u8>>,
+        splitter: crate::adapters::sse::Splitter,
         events: &mut Vec<Event>,
     ) -> Result<Handed, AttemptFailure> {
         held.extend_from_slice(&frame);
@@ -480,6 +506,8 @@ impl Proxy {
                     headers: response.headers().clone(),
                     first: held,
                     rest: Some((response, true)),
+                    after,
+                    splitter: Some(splitter),
                     events: std::mem::take(events),
                 })
             }
@@ -491,6 +519,8 @@ impl Proxy {
                     headers: response.headers().clone(),
                     first: held,
                     rest: None,
+                    after,
+                    splitter: None,
                     events: std::mem::take(events),
                 })
             }
@@ -501,6 +531,8 @@ impl Proxy {
                     headers: response.headers().clone(),
                     first: held,
                     rest: None,
+                    after,
+                    splitter: None,
                     events: std::mem::take(events),
                 })
             }
@@ -528,6 +560,8 @@ impl Proxy {
             headers,
             first,
             rest,
+            after,
+            splitter,
             ..
         } = handed;
         let winner = machine
@@ -542,14 +576,23 @@ impl Proxy {
         );
         let body = match rest {
             Some((response, streamed)) => {
+                // The held bytes and the committing frame go first, then
+                // the frames of the commit chunk after it, then the
+                // upstream as it goes on. An end marker already among
+                // those frames ends the response there; the upstream is
+                // let go and there is nothing more to read.
+                let ended = after
+                    .iter()
+                    .any(|frame| adapter.read_frame(status, frame).effect == Effect::End);
+                let mut buffered = VecDeque::from([first]);
+                buffered.extend(after);
                 let tail = Tail {
-                    response: Some(response),
-                    splitter: streamed.then(crate::adapters::sse::Splitter::with_default_limit),
+                    response: (!ended).then_some(response),
+                    splitter,
                     streamed,
                     status,
                     adapter: Arc::clone(adapter),
-                    // The held frames and the one that committed go first.
-                    buffered: VecDeque::from([first]),
+                    buffered,
                     reservation,
                 };
                 Body::from_stream(TailStream {
@@ -557,7 +600,15 @@ impl Proxy {
                     reading: None,
                 })
             }
-            None => Body::from(first),
+            None => {
+                // With no upstream to pass through, the frames after the
+                // committing one are still owed to the client.
+                let mut first = first;
+                for frame in after {
+                    first.extend_from_slice(&frame);
+                }
+                Body::from(first)
+            }
         };
         let mut response = Response::new(body);
         *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -754,6 +805,14 @@ struct Handed {
     /// The upstream to pass through after commit, and whether it is a
     /// stream of frames.
     rest: Option<(UpstreamResponse, bool)>,
+    /// The frames of the committing chunk that came after the frame that
+    /// committed. They are content the client is owed; dropping them cuts
+    /// the stream short.
+    after: Vec<Vec<u8>>,
+    /// The splitter that was reading the committed stream, with whatever
+    /// partial frame it holds. The tail carries on with it: a fresh one
+    /// would split the chunk that completes that partial frame wrong.
+    splitter: Option<crate::adapters::sse::Splitter>,
 }
 
 /// The rest of a committed response: whatever the backend sends goes to
@@ -1674,6 +1733,60 @@ mod tests {
         assert!(b.requests().is_empty());
         harness.released().await;
     }
+
+    #[tokio::test]
+    async fn frames_in_the_committing_chunk_go_to_the_client_in_order() {
+        // One HTTP chunk carries the role frame (which is held), the
+        // content frame that commits, and the end marker: every frame of
+        // the chunk reaches the client, in order, none dropped at commit.
+        let all = joined(&[ROLE, CONTENT, DONE]);
+        let (a, b) = pair(
+            vec![Action::Reply(Reply::new(200, &all))],
+            vec![good_stream()],
+        )
+        .await;
+        let harness = Harness::start(vec![Box::new(Chat)], chat_config(&a, &b)).await;
+        let response = harness.post("/v1/chat/completions", &body(true), &[]).await;
+        assert_eq!(response.status().as_u16(), 200);
+        let got = bytes_of(response).await;
+        assert_eq!(got, all, "the end marker after the commit is not lost");
+        assert!(b.requests().is_empty(), "committed to a");
+        harness.released().await;
+    }
+
+    #[tokio::test]
+    async fn a_frame_split_across_chunks_after_the_commit_is_reassembled() {
+        // The first chunk commits on the content frame and ends partway
+        // through the end marker; the rest of the marker arrives in the
+        // next chunk. The tail carries on with the splitter that was
+        // reading the stream: a fresh one would forward the second chunk
+        // as a frame missing its beginning.
+        let mut first = joined(&[ROLE, CONTENT]);
+        first.extend_from_slice(&DONE[..8]);
+        let second = DONE[8..].to_vec();
+        let (a, b) = pair(
+            vec![Action::Reply(Reply {
+                status: 200,
+                headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+                chunks: vec![
+                    (std::time::Duration::ZERO, first),
+                    (std::time::Duration::ZERO, second),
+                ],
+                end: End::Close,
+                pause: std::time::Duration::ZERO,
+            })],
+            vec![good_stream()],
+        )
+        .await;
+        let harness = Harness::start(vec![Box::new(Chat)], chat_config(&a, &b)).await;
+        let response = harness.post("/v1/chat/completions", &body(true), &[]).await;
+        assert_eq!(response.status().as_u16(), 200);
+        let got = bytes_of(response).await;
+        assert_eq!(got, joined(&[ROLE, CONTENT, DONE]));
+        assert!(b.requests().is_empty(), "committed to a");
+        harness.released().await;
+    }
+
     #[tokio::test]
     async fn the_attempt_timeout_does_not_fail_over_a_request_committed_on_sending() {
         // A request that is not safe to repeat commits when it is sent:
