@@ -19,9 +19,13 @@
 // @joestump 12/29/2026 - `Accepted` carries the client's headers, which the
 //   proxy handler (#23) forwards to the backend by exclusion, and the
 //   `501 proxy_not_built` answer is gone with it.
+// @review-agent 12/30/2026 - `bears_token` refuses an empty configured
+//   token instead of comparing two empty strings and accepting `Bearer `.
+//   `routes` mounts each path once, because two adapters sharing a path
+//   between two methods panicked axum at startup.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     io,
     pin::Pin,
@@ -34,7 +38,7 @@ use axum::{
     Router,
     body::{Body, to_bytes},
     extract::{Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, Uri, Version, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
     routing::any,
@@ -113,9 +117,18 @@ struct ControlState {
 // Governing: ADR-0008, SPEC-0005 REQ "Shared HTTP Transport"
 pub fn routes(registry: &Registry, settings: Settings, dispatch: Arc<dyn Dispatch>) -> Router {
     let mut router = Router::new();
+    // One mount per path. `any` covers every method, and `controls` is what
+    // refuses a method no adapter declares on that path; a second
+    // `route(path, any(..))` for the same path panics in axum ("Cannot merge
+    // two `MethodRouter`s that both have a fallback"), which the registry
+    // happily allows: two adapters sharing a path between a `POST` and a
+    // `PUT` declare two different routes.
+    let mut mounted: HashSet<&str> = HashSet::new();
     for adapter in registry.adapters() {
         for route in adapter.routes() {
-            router = router.route(route.path, any(deliver));
+            if mounted.insert(route.path) {
+                router = router.route(route.path, any(deliver));
+            }
         }
     }
     let state = ControlState::new(registry, settings, dispatch);
@@ -284,6 +297,12 @@ fn refused(
 /// about how much of a wrong token was right. Nothing here is logged.
 // Governing: SPEC-0001 REQ "Authentication"
 fn bears_token(headers: &HeaderMap, token: &str) -> bool {
+    // An empty configured token authenticates nobody: `Bearer ` presents no
+    // credential, and comparing two empty strings would accept it. Config
+    // reads an empty token as unset, so this is the second barrier.
+    if token.is_empty() {
+        return false;
+    }
     let Some(value) = headers.get(header::AUTHORIZATION) else {
         return false;
     };
@@ -406,10 +425,6 @@ pub async fn serve(
     }
     Ok(())
 }
-
-/// Unused today; kept out of the way so the unused-import lint stays quiet.
-#[allow(dead_code)]
-fn unused(_: Method, _: Version, _: Uri) {}
 
 #[cfg(test)]
 mod tests {
@@ -871,6 +886,140 @@ mod tests {
         assert_eq!(response.status().as_u16(), 404);
     }
 
+    /// Two adapters may share a path as long as their methods differ, which
+    /// the registry allows; mounting the path twice panics in axum, so the
+    /// transport mounts each path once and lets the controls pick the method.
+    #[tokio::test]
+    async fn two_adapters_sharing_one_path_serve_their_own_methods() {
+        let seen = Arc::new(Seen::default());
+        let registry = Registry::new(vec![
+            Box::new(Echo {
+                name: "poster",
+                routes: vec![Route {
+                    method: Method::Post,
+                    path: "/shared",
+                }],
+            }),
+            Box::new(Echo {
+                name: "putter",
+                routes: vec![Route {
+                    method: Method::Put,
+                    path: "/shared",
+                }],
+            }),
+        ])
+        .unwrap();
+        let settings = Settings::new(None, 8_388_608, 256);
+        let router = crate::server::router(
+            "/metrics",
+            None,
+            routes(
+                &registry,
+                settings,
+                Arc::new(TestDispatch { seen: seen.clone() }),
+            ),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            serve(listener, router, async move {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+        });
+        let client = http1();
+        let (status, _) = status_and_text(
+            client
+                .post(url(&address, "/shared"))
+                .body(ECHO)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let (status, text) = status_and_text(
+            client
+                .put(url(&address, "/shared"))
+                .body(ECHO)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, 200, "{text}");
+        let seen = seen.requests();
+        assert_eq!(seen.len(), 2, "both methods reached their adapter");
+        assert_eq!(
+            (seen[0].0.method, seen[0].0.path),
+            (Method::Post, "/shared")
+        );
+        assert_eq!((seen[1].0.method, seen[1].0.path), (Method::Put, "/shared"));
+        // A method nobody declares on the shared path is still a `404`.
+        let (status, _) = status_and_text(
+            client
+                .patch(url(&address, "/shared"))
+                .body(ECHO)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, 404);
+        let _ = stop;
+    }
+
+    /// A dispatch that answers every request with `501 proxy_not_built` in
+    /// the adapter's own format, as the shell did before the proxy handler
+    /// of #23 landed.
+    struct NotBuilt;
+
+    impl Dispatch for NotBuilt {
+        fn dispatch(&self, accepted: Accepted) -> Pin<Box<dyn Future<Output = Response> + Send>> {
+            let error = SwitchmanError::new(
+                StatusCode::NOT_IMPLEMENTED.as_u16(),
+                "proxy_not_built",
+                "switchman does not proxy yet",
+            );
+            let body = accepted.adapter.write_error(&error);
+            Box::pin(async move {
+                (
+                    StatusCode::NOT_IMPLEMENTED,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    body,
+                )
+                    .into_response()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_501_is_written_in_the_adapters_own_format() {
+        let registry = Registry::new(vec![Box::new(Echo::new())]).unwrap();
+        let settings = Settings::new(None, 8_388_608, 256);
+        let dispatch = Arc::new(NotBuilt);
+        let router = crate::server::router("/metrics", None, routes(&registry, settings, dispatch));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            serve(listener, router, async move {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+        });
+        let (status, text) = status_and_text(post(&address, None, ECHO).await).await;
+        assert_eq!(status, 501, "{text}");
+        assert!(
+            text.contains("proxy_not_built") && text.contains("echo-error"),
+            "{text}"
+        );
+        let _ = stop;
+    }
+
     #[test]
     fn the_token_is_compared_exactly_and_case_blind_in_the_scheme() {
         let mut headers = HeaderMap::new();
@@ -889,6 +1038,15 @@ mod tests {
             assert!(!bears_token(&headers, TOKEN), "{wrong:?}");
         }
         assert!(!bears_token(&HeaderMap::new(), TOKEN));
+    }
+
+    #[test]
+    fn an_empty_configured_token_authenticates_nobody() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer "));
+        assert!(!bears_token(&headers, ""));
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer"));
+        assert!(!bears_token(&headers, ""));
     }
 
     #[test]

@@ -6,6 +6,8 @@
 //!   scenarios.
 //! @joestump 12/29/2026 - A non-loopback bind without a token still prints:
 //!   the rule belongs to the server, not to configuration (#20).
+//! @review-agent 12/30/2026 - Assert the empty token here prints no token at
+//!   all, because it read as a set one.
 use std::process::{Command, Output};
 
 /// Runs `switchman` with no inherited `SWITCHMAN_*` variables.
@@ -44,6 +46,10 @@ fn a_lan_bind_without_a_token_still_prints_under_check_config() {
     );
     assert!(stdout.contains("listen = \"0.0.0.0:9000\""), "{stdout}");
     assert!(stdout.contains("[auth]"), "{stdout}");
+    assert!(
+        !stdout.contains("token ="),
+        "an empty token is no token: {stdout}"
+    );
 }
 
 #[test]
