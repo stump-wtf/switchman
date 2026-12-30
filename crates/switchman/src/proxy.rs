@@ -1052,6 +1052,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_keepalive_then_a_broken_connection_fails_over_without_a_commit() {
+        // A keepalive is a neutral frame: it is held, never commits. The
+        // reset that follows it ends the attempt before commit, so the
+        // machine fails over and the client gets `b`'s frames alone.
+        let (a, b) = pair(
+            vec![Action::Reply(
+                Reply::stream(&[KEEPALIVE])
+                    .ending(End::Reset)
+                    .then_after(std::time::Duration::from_millis(300)),
+            )],
+            vec![good_stream()],
+        )
+        .await;
+        let harness = Harness::start(vec![Box::new(Chat)], chat_config(&a, &b)).await;
+        let response = harness.post("/v1/chat/completions", &body(true), &[]).await;
+        assert_eq!(response.status().as_u16(), 200);
+        let got = bytes_of(response).await;
+        assert_eq!(got, joined(&[ROLE, CONTENT, DONE]), "the frames of b");
+        assert_eq!(a.requests().len(), 1);
+        assert_eq!(b.requests().len(), 1);
+        harness.released().await;
+    }
+
+    #[tokio::test]
     async fn a_400_answer_reaches_the_client_unchanged_and_no_other_backend_is_contacted() {
         let (a, b) = pair(
             vec![Action::Reply(
