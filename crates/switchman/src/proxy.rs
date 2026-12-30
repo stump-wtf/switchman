@@ -165,15 +165,23 @@ impl Proxy {
             // Governing: SPEC-0001 REQ "Attempt-Scoped Guards"
             //
             // The timeout stops at commit: it wraps the attempt up to the
-            // handover alone, and the tail after it is not bounded.
-            let ended = match tokio::time::timeout(self.attempt_timeout, self.until_commit(attempt))
-                .await
-            {
-                Err(_elapsed) => Err(AttemptFailure {
-                    reason: Reason::TimedOut,
-                    sent: false,
-                }),
-                Ok(ended) => ended,
+            // handover alone, and the tail after it is not bounded. A
+            // request that commits on sending is already committed the
+            // moment it goes out, so the attempt timeout does not apply to
+            // it at all — only the connect timeout bounds the connect
+            // phase. Wrapping one anyway would let the timeout fire after
+            // the request was sent and fail the attempt over, sending it
+            // twice.
+            let ended = if safe_to_repeat {
+                match tokio::time::timeout(self.attempt_timeout, self.until_commit(attempt)).await {
+                    Err(_elapsed) => Err(AttemptFailure {
+                        reason: Reason::TimedOut,
+                        sent: false,
+                    }),
+                    Ok(ended) => ended,
+                }
+            } else {
+                self.until_commit(attempt).await
             };
             match ended {
                 Err(failure) => {
@@ -1664,6 +1672,40 @@ mod tests {
         let response = harness.post("/v1/chat/completions", &body(true), &[]).await;
         assert_eq!(bytes_of(response).await, joined(&[ROLE, CONTENT, DONE]));
         assert!(b.requests().is_empty());
+        harness.released().await;
+    }
+    #[tokio::test]
+    async fn the_attempt_timeout_does_not_fail_over_a_request_committed_on_sending() {
+        // A request that is not safe to repeat commits when it is sent:
+        // the attempt timeout must not fire after the send and fail the
+        // attempt over, because a retry would send the request twice. The
+        // first chunk here is slower than the attempt timeout.
+        let delayed = Reply {
+            status: 200,
+            headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+            chunks: vec![
+                (std::time::Duration::from_millis(1500), ECHO_DELTA.to_vec()),
+                (std::time::Duration::ZERO, ECHO_END.to_vec()),
+            ],
+            end: End::Close,
+            pause: std::time::Duration::ZERO,
+        };
+        let (a, b) = pair(
+            vec![Action::Reply(delayed)],
+            vec![Action::Reply(Reply::stream(&[ECHO_DELTA, ECHO_END]))],
+        )
+        .await;
+        let mut config = echo_harness(&a, &b);
+        config.routing.attempt_timeout_seconds = 1;
+        let harness = Harness::start(vec![Box::new(NotRepeatable::default())], config).await;
+        let response = harness.post("/echo", ECHO, &[]).await;
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(bytes_of(response).await, joined(&[ECHO_DELTA, ECHO_END]));
+        assert_eq!(a.requests().len(), 1, "sent once");
+        assert!(
+            b.requests().is_empty(),
+            "committed on sending: never sent to another backend"
+        );
         harness.released().await;
     }
 }
