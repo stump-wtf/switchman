@@ -271,8 +271,6 @@ impl BackendServer {
                     context_length: None,
                 })
                 .collect(),
-            agent: None,
-            forward_authorization: false,
         }
     }
 }
