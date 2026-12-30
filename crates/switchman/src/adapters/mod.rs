@@ -18,9 +18,12 @@
 // @joestump 12/29/2026 - Adapters are held in an `Arc` and `get` hands one
 //   out, so the transport can name the adapter that serves a request across
 //   the await points of the proxy handler (#20).
+// @joestump 12/29/2026 - Added for issue #22: `adapters/sse.rs`, the SSE
+//   frame splitter and the classifier that gives each frame its effect.
 
 pub mod chat;
 pub mod contract;
+pub mod sse;
 #[cfg(test)]
 pub mod testing;
 

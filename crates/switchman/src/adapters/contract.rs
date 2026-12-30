@@ -9,6 +9,8 @@
 //   request names, not the backend's first, and checks that the message text
 //   is still in the rewritten body: the view holds none, so it could not show
 //   a rewrite that edited it.
+// @joestump 12/29/2026 - The chat adapter's samples are its recorded SSE
+//   stream, so the commit rule covers the streamed half too.
 
 use super::{Effect, ProtocolAdapter, Route, SwitchmanError};
 use crate::config::Backend;
