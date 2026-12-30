@@ -61,8 +61,8 @@ does not exist yet, and being in the core makes it provable, not proven.
 * The toolchain: the pinned release ships binaries for x86-linux and arm64-macos
   and pins Rust `1.100.1`, while the workspace builds on `1.96`. Verification is a
   separate job from `make lint` and `make test`, not part of them.
-* The classifiers and protocol clients (`rmcp`, `a2a-client-lf`, HTTP): they do
-  I/O, so they live in the shell and are unverified.
+* The classifiers, the chat adapter (ADR-0008) and the HTTP client: they do I/O, so
+  they live in the shell and are unverified.
 
 ### What is given up
 

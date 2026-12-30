@@ -75,20 +75,19 @@ pub struct BackendSnapshot {
 /// Why a backend was left out. The string form is stable so that the trace
 /// and the error body agree.
 ///
-/// @joestump 12/28/2026 - Added. `Affinity`, `Policy` and `MissingTool`
-///   are named by SPEC-0001; nothing produces them yet.
+/// @joestump 12/28/2026 - Added. `Policy` is named by SPEC-0001; nothing
+///   produces it yet.
+/// @joestump-agent 12/29/2026 - Removed two reasons that belonged to
+///   protocols switchman no longer carries; `Policy` remains the only one
+///   nothing produces yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RejectionReason {
     /// The backend does not serve the request's model.
     NotServed,
-    /// Another backend holds the task or context the request names.
-    Affinity,
     /// Policy does not permit the backend.
     Policy,
     /// The snapshot reports the backend unavailable.
     Unavailable,
-    /// The backend is known to lack the tool an MCP tool call names.
-    MissingTool,
     /// The backend's context is shorter than the request's token estimate.
     ContextLength,
     /// The circuit breaker is open.
@@ -100,10 +99,8 @@ impl RejectionReason {
     pub fn as_str(self) -> &'static str {
         match self {
             RejectionReason::NotServed => "not_served",
-            RejectionReason::Affinity => "affinity",
             RejectionReason::Policy => "policy",
             RejectionReason::Unavailable => "unavailable",
-            RejectionReason::MissingTool => "missing_tool",
             RejectionReason::ContextLength => "context_length",
             RejectionReason::BreakerOpen => "breaker_open",
         }
@@ -1121,10 +1118,8 @@ mod tests {
     #[test]
     fn every_reason_has_a_stable_string_form() {
         assert_eq!(RejectionReason::NotServed.as_str(), "not_served");
-        assert_eq!(RejectionReason::Affinity.as_str(), "affinity");
         assert_eq!(RejectionReason::Policy.as_str(), "policy");
         assert_eq!(RejectionReason::Unavailable.as_str(), "unavailable");
-        assert_eq!(RejectionReason::MissingTool.as_str(), "missing_tool");
         assert_eq!(RejectionReason::ContextLength.as_str(), "context_length");
         assert_eq!(RejectionReason::BreakerOpen.as_str(), "breaker_open");
     }

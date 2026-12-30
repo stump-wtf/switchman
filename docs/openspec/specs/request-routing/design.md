@@ -60,9 +60,7 @@ permits, the request view and the snapshot, and returns the eligible backends pl
 reason for each one left out. The router then gets a snapshot of the eligible ones only.
 
 **Rationale**: exactly one router runs per request. A capability check inside the
-capability match router would be missing from the other four, while
-[ADR-0008](../../../adrs/ADR-0008-speak-the-internals-of-chat-mcp-and-a2a.md) says an MCP
-backend that lacks the called tool is never a candidate. The same holds for availability,
+capability match router would be missing from the other four. The same holds for availability
 and for the model: a chat backend that does not list the request's `model` can never serve
 it, so a request for a model nobody serves fails once, with `model_not_found`, instead of
 spending an attempt on every backend.
@@ -77,19 +75,19 @@ backend moved to the same next one.
 **Alternatives considered**:
 - Policy edits the routed list: rejected, see the measurement above and
   [SPEC-0002](../policy-evaluation/design.md).
-- Treating an unknown capability as missing: rejected. One failed listing would take an MCP
-  backend out for every tool call.
-- Comparing the tools of a chat request with tool listings: rejected. The client runs the
-  tools it defines, while a listing names tools the backend's server runs. A coding agent
-  that sends its own tools would be refused by every backend that has a listing.
+- Treating an unknown capability as missing: rejected. A backend whose `context_length`
+  is not configured would be left out of every request.
+- Leaving out a backend because of the tools a chat request defines: rejected. The client
+  runs those tools and the model only asks for them, so a coding agent that sends its own
+  tools would be refused by every backend.
 - Letting each router check: rejected, five copies of the same rule.
 
 ### Least-latency tries unobserved backends first
 
 **Choice**: a backend without a latency average goes to the front, in static priority
 order. The average is set and updated by the time from the start of an attempt to its first
-content. Commit is not the measure: a tool call commits when it is sent, long before the
-backend has shown how fast it is.
+content. Commit is not the measure: a request that is not safe to repeat commits when it is
+sent, long before the backend has shown how fast it is.
 
 **Rationale**: every backend has to be tried once before latencies can be compared. In a
 model of seven bursts over four backends, placing unobserved ones at the median sent all
@@ -142,8 +140,7 @@ the full argument.
 
 **Alternatives considered**:
 - A hard pin that makes the pinned backend the only eligible one: rejected, it ignores
-  load and needs a second rule for a backend that is down. Task ownership keeps that
-  shape because a task exists on one backend; a cache is only a hint.
+  load and needs a second rule for a backend that is down. A cache is only a hint.
 - Consistent hashing over the backends: rejected, it says where a session should go, not
   where its cache is, and after a failover it would send every later turn back to be
   re-prefilled.
@@ -202,10 +199,9 @@ backend that refuses the connection is failed over in both cases.
 
 **Alternatives considered**:
 - One event per cause: rejected, the core would have three events with the same transition.
-- No failover at all for these requests: rejected, a stopped agent or tool server is the most
-  common failure and nothing has been sent to it yet.
+- No failover at all for these requests: rejected, a stopped backend is the most common
+  failure and nothing has been sent to it yet.
 - Repeating after a `503` or `429`: open, see below. Neither proves that nothing was done.
-- Relying on the backend to detect duplicates: rejected, A2A only says that agents may do so.
 
 ### Frame meaning decides commit
 
@@ -242,7 +238,7 @@ budget would add a setting and an outcome without limiting anything new.
 attempt and reports an open one as `Skipped`; it reports a timeout as `UpstreamError`. It
 updates the breakers when an attempt ends and the latency average when its first content
 arrives, through pure rules in the core. Landing in `Committed` is not a success by itself:
-a tool call commits before the backend has done anything.
+a request that is not safe to repeat commits before the backend has done anything.
 
 **Rationale**: the shell owns shared state and the clock; the core owns the rules. No
 lock is held while deciding, except the short one that least-in-flight needs to route and
@@ -328,8 +324,7 @@ Greenfield; nothing to migrate.
 
 ## Open Questions
 
-- Should there be a time limit for the first response to a request that committed when it was sent? A tool server that accepts the call and never answers holds the request until the client gives up. A limit could only return an error, not fail over.
+- Should there be a time limit for the first response to a request that committed when it was sent? A backend that accepts the request and never answers holds the request until the client gives up. A limit could only return an error, not fail over.
 - Should a `503` or `429` to a request that is not safe to repeat allow failover? Usually the backend did nothing, but the status does not prove it. Today it goes to the client.
-- Whether an A2A or MCP request can have a session: the pin key names the request's `model`, which those requests do not have, so a request without one has no key to look up.
 - What should a cost weight represent by default for local backends, which have no monetary price? The operator sets it today; the OpenTelemetry attempt traces may later suggest it.
 - Is a client-supplied `traceparent` trusted or always replaced? Belongs to [SPEC-0004](../decision-tracing/spec.md).

@@ -18,17 +18,12 @@ switchman makes four kinds of decision per request: classification, policy evalu
 
 ### Requirement: One Request Span Per Inbound Request
 
-Every inbound HTTP request MUST produce exactly one root span. The span name SHOULD follow the GenAI span-name template `{gen_ai.operation.name} {gen_ai.request.model}` (for example `chat qwen2.5-coder-32b`), falling back to `{gen_ai.operation.name}` when the model is not yet known. For the other protocols it SHOULD follow their conventions: `{a2a.method.name}` for A2A (for example `SendMessage`), and `{mcp.method.name} {gen_ai.tool.name}` for an MCP tool call (for example `tools/call get_weather`), or `{mcp.method.name}` for other MCP requests. The request span MUST start before the first decision and MUST end after the response stream completes or the request fails.
+Every inbound HTTP request MUST produce exactly one root span. The span name SHOULD follow the GenAI span-name template `{gen_ai.operation.name} {gen_ai.request.model}` (for example `chat qwen2.5-coder-32b`), falling back to `{gen_ai.operation.name}` when the model is not yet known. The request span MUST start before the first decision and MUST end after the response stream completes or the request fails.
 
 #### Scenario: Streaming chat request
 
 - **WHEN** a client sends `POST /v1/chat/completions` with `"stream": true`
 - **THEN** exactly one request span is created, and it ends only after the SSE stream from the winning backend completes, fails, or is closed by the client
-
-#### Scenario: MCP tool call
-
-- **WHEN** a client calls the tool `get_weather` at `/mcp/home`
-- **THEN** the request span is named `tools/call get_weather` and its arguments appear on no span
 
 #### Scenario: Request with no model in the body
 
@@ -57,9 +52,9 @@ No span MUST carry `lattice.eval.task_outcome`. switchman cannot know whether th
 - **WHEN** `vllm-main` and `ollama-fallback` are configured, and `ollama-fallback` is not eligible because its context is shorter than the request's token estimate
 - **THEN** the routing span records the candidate list `[vllm-main]` and the rejection reason `context_length` for `ollama-fallback`, and the request span records `vllm-main` as the winner once it commits
 
-#### Scenario: Tool call that fails after it was sent
+#### Scenario: Request that is not safe to repeat fails after it was sent
 
-- **WHEN** an MCP tool call that is not safe to repeat is sent to `a`, and `a` closes the connection without an answer
+- **WHEN** a request that the adapter marked as not safe to repeat is sent to `a`, and `a` closes the connection without an answer
 - **THEN** the only attempt span has `switchman.committed` true, `switchman.commit.cause` `sending` and an `error.type`, and the winner is `a`
 
 #### Scenario: Winner after a failover
@@ -190,13 +185,7 @@ All concurrent operations MUST follow safe concurrency patterns:
 
 | Attribute | Type | Notes |
 |---|---|---|
-| `gen_ai.operation.name` | string | `chat` for `/v1/chat/completions`, `execute_tool` for an MCP `tools/call`; absent for other MCP requests and for A2A |
-| `a2a.method.name` | string | A2A only |
-| `a2a.task.id` | string | A2A only, when the request or response has one |
-| `mcp.method.name` | string | MCP only |
-| `gen_ai.tool.name` | string | MCP `tools/call` only |
-| `switchman.agent` | string | A2A only: the agent name from the path |
-| `switchman.mcp.server` | string | MCP only: the server name from the path |
+| `gen_ai.operation.name` | string | `chat` for `/v1/chat/completions` |
 | `gen_ai.request.model` | string | Model from the request body |
 | `gen_ai.request.stream` | boolean | Set when the request streams |
 | `gen_ai.request.max_tokens` | int | When present in the request |

@@ -133,8 +133,7 @@ kept in memory for a bounded time.
 
 ### A hard pin
 
-The pinned backend is the only eligible backend for as long as it is available, as task
-ownership treats the backend that holds an A2A task (ADR-0008).
+The pinned backend is the only eligible backend for as long as it is available.
 
 * Good, because the session never moves while its backend is up, so its cache is always
   the one that is hit.
@@ -142,9 +141,9 @@ ownership treats the backend that holds an A2A task (ADR-0008).
 * Bad, because it ignores load. Every session of a model goes where the router first put
   it and stays there; with static priority that is the first backend, so one backend fills
   while the others idle.
-* Bad, because it needs a second rule for a backend that is down: fail the request, as task
-  ownership does, which turns a cache hint into an outage, or fall back to another backend,
-  which is a soft pin with more steps.
+* Bad, because it needs a second rule for a backend that is down: fail the request,
+  which turns a cache hint into an outage, or fall back to another backend, which is a
+  soft pin with more steps.
 * Bad, because a pin inside eligibility makes eligibility depend on mutable session state,
   and a pin after it would have to add a backend to the list.
 
@@ -201,7 +200,7 @@ flowchart LR
   applied to).
 * ADR-0007: trace every decision with OpenTelemetry (`switchman.session.pin` and
   `switchman.session.id`).
-* ADR-0008: pluggable protocol adapters over one HTTP transport (task ownership, the hard
-  pin that an A2A task has).
+* ADR-0008: a pluggable protocol adapter over one shared HTTP transport (the adapter
+  that reads the model and the session header into the request view).
 * SPEC-0001 implements this decision in its requirement "Session Pinning". SPEC-0006 names
   the `session.*` keys.

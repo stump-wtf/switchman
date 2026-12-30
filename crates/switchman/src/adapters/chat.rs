@@ -446,8 +446,6 @@ mod tests {
                     context_length: None,
                 },
             ],
-            agent: None,
-            forward_authorization: false,
         }
     }
 
@@ -473,7 +471,6 @@ mod tests {
         assert_eq!(view.message_count, 3);
         assert_eq!(view.tool_count, 2);
         assert_eq!(view.tool_names, ["get_weather", "lights_off"]);
-        assert_eq!(view.tool, None);
         assert!(view.estimated_prompt_tokens > 0);
         // (39 + 6 + 43 + 4 + 43 + 4) / 4 + 3 * 4 + (11 + 15 + 10) / 4 + 2 * 8
         assert_eq!(view.estimated_prompt_tokens, 71);
