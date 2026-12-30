@@ -11,13 +11,20 @@
 // @joestump 12/28/2026 - Added for issue #17: the traffic half of the trait,
 //   the registry with its route conflict check, and the contract tests every
 //   adapter runs (#21 passes its chat adapter through them).
+// @joestump 12/28/2026 - Added for issue #21: the chat adapter
+//   (`adapters/chat.rs`), the request view's role census and tool names, and
+//   `TopFields`, the one read of a body's top level that keeps every field's
+//   exact text and refuses a key read twice.
 
+pub mod chat;
 pub mod contract;
 #[cfg(test)]
 pub mod testing;
 
 use std::collections::HashMap;
 use std::fmt;
+
+use serde_json::value::RawValue;
 
 use crate::config::Backend;
 
@@ -77,19 +84,127 @@ pub struct RequestView {
     pub message_count: usize,
     /// How many tool definitions the request holds.
     pub tool_count: usize,
+    /// The names of the tool definitions, in the order the request lists
+    /// them. A protocol without tool definitions leaves it empty.
+    pub tool_names: Vec<String>,
+    /// How many messages the request holds per role, in order of first
+    /// appearance. A protocol without roles leaves it empty.
+    pub role_census: Vec<RoleCount>,
     /// The key of the session the request names, when it names one.
     pub session_key: Option<String>,
     /// The shell's estimate of the prompt size, in tokens.
     pub estimated_prompt_tokens: usize,
 }
 
+/// One role and how many messages the request holds with it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RoleCount {
+    pub role: String,
+    pub count: usize,
+}
+
 impl RequestView {
+    /// The role census as a span or a log spells it, such as
+    /// `system:1,user:2`. Empty for a protocol without roles.
+    pub fn census(&self) -> String {
+        self.role_census
+            .iter()
+            .map(|r| format!("{}:{}", r.role, r.count))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
     /// Every string field, for the contract tests: none may hold content
     /// from the request.
     pub fn strings(&self) -> impl Iterator<Item = &str> {
         [self.model.as_deref(), self.session_key.as_deref()]
             .into_iter()
             .flatten()
+            .chain(self.tool_names.iter().map(String::as_str))
+            .chain(self.role_census.iter().map(|r| r.role.as_str()))
+    }
+}
+
+/// The top level of a JSON object body, each field's value kept as the
+/// exact text the client sent. Only the fields an adapter reads are
+/// checked for a repeat; a map read through `serde_json::Value` would
+/// silently keep the last of two, while a backend may use the first.
+// Governing: SPEC-0005 REQ "Shared HTTP Transport", REQ "Unknown Fields Forwarded Unchanged"
+pub struct TopFields<'a> {
+    pub fields: Vec<(&'a str, &'a RawValue)>,
+}
+
+/// Why a body's top level could not be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TopError {
+    /// Not JSON, or not an object.
+    Malformed,
+    /// A key the adapter reads appears twice.
+    Duplicate(&'static str),
+}
+
+impl std::error::Error for TopError {}
+
+impl fmt::Display for TopError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TopError::Malformed => f.write_str("the body is not a JSON object"),
+            TopError::Duplicate(key) => write!(f, "the field `{key}` appears twice"),
+        }
+    }
+}
+
+impl TopFields<'_> {
+    /// Reads the top level of `body`, a UTF-8 JSON object. `read` names the
+    /// keys the adapter reads; one of them appearing twice is an error.
+    pub fn parse<'a>(body: &'a [u8], read: &[&'static str]) -> Result<TopFields<'a>, TopError> {
+        struct Keys<'k, 'd> {
+            read: &'k [&'static str],
+            duplicate: &'d mut Option<&'static str>,
+        }
+        impl<'de> serde::de::Visitor<'de> for Keys<'_, '_> {
+            type Value = TopFields<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut fields: Vec<(&str, &RawValue)> = Vec::new();
+                while let Some(key) = map.next_key::<&str>()? {
+                    let value = map.next_value::<&RawValue>()?;
+                    if let Some(read) = self.read.iter().copied().find(|k| *k == key)
+                        && fields.iter().any(|(name, _)| *name == key)
+                    {
+                        *self.duplicate = Some(read);
+                        return Err(serde::de::Error::custom(TopError::Duplicate("")));
+                    }
+                    fields.push((key, value));
+                }
+                Ok(TopFields { fields })
+            }
+        }
+        let mut duplicate = None;
+        use serde::Deserializer as _;
+        let mut de = serde_json::Deserializer::from_slice(body);
+        let found = de
+            .deserialize_map(Keys {
+                read,
+                duplicate: &mut duplicate,
+            })
+            .ok();
+        // The whole body must be one object: a second value after it is malformed.
+        let whole = de.end().is_ok();
+        match found {
+            Some(fields) if whole && duplicate.is_none() => Ok(fields),
+            _ => Err(duplicate.map_or(TopError::Malformed, TopError::Duplicate)),
+        }
+    }
+
+    /// The exact text of one field, `None` when the body lacks it.
+    pub fn get(&self, key: &str) -> Option<&RawValue> {
+        self.fields.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
     }
 }
 
@@ -128,6 +243,12 @@ impl SwitchmanError {
             message: message.into(),
             param: None,
         }
+    }
+
+    /// The same error, naming the field at fault.
+    pub fn with_param(mut self, param: Option<&str>) -> Self {
+        self.param = param.map(str::to_string);
+        self
     }
 }
 

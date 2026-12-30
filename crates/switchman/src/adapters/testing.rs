@@ -96,6 +96,7 @@ impl ProtocolAdapter for Echo {
                 .and_then(|v| v.as_str())
                 .map(str::to_string),
             estimated_prompt_tokens: body.len() / 4,
+            ..RequestView::default()
         };
         Ok(Request {
             view,

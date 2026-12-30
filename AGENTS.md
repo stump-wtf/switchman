@@ -30,6 +30,9 @@ intent, not behaviour. `otel.endpoint` is a config setting nothing reads yet.
   `adapters::contract::check` with its own samples; `src/adapters/testing.rs`
   holds a test adapter for an invented protocol and one broken adapter per
   rule.
+  The first real adapter is `src/adapters/chat.rs`: the request half of
+  `POST /v1/chat/completions`, read into the view and rewritten by exact
+  field text (`adapters::TopFields`); its SSE response half is not built.
 
 Shared dependencies are declared once under `[workspace.dependencies]` in the
 root `Cargo.toml` and pulled in by crates with `crate.workspace = true`.
