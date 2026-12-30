@@ -24,7 +24,6 @@ The adapters' output feeds the request view consumed by policy and routing ([SPE
 - A full OpenAI API surface: only `/v1/chat/completions` and `GET /v1/models`.
 - Tokenizer-accurate prompt estimation; the estimate is a heuristic, exact counts come from backend usage reports.
 
-[ADR-0008](../../../adrs/ADR-0008-speak-the-internals-of-chat.md) makes protocol inspection and management a pluggable framework: one adapter interface over one shared HTTP transport,
 ## Decisions
 
 ### One adapter interface with two halves
