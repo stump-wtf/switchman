@@ -83,6 +83,8 @@ pub struct Reply {
     /// Each chunk and the delay before it.
     pub chunks: Vec<(Duration, Vec<u8>)>,
     pub end: End,
+    /// How long to wait after the last chunk before ending the reply.
+    pub pause: Duration,
 }
 
 impl Reply {
@@ -93,6 +95,7 @@ impl Reply {
             headers: Vec::new(),
             chunks: vec![(Duration::ZERO, body.to_vec())],
             end: End::Close,
+            pause: Duration::ZERO,
         }
     }
 
@@ -106,6 +109,7 @@ impl Reply {
                 .map(|f| (Duration::ZERO, f.to_vec()))
                 .collect(),
             end: End::Close,
+            pause: Duration::ZERO,
         }
     }
 
@@ -122,6 +126,13 @@ impl Reply {
 
     pub fn ending(self, end: End) -> Self {
         Self { end, ..self }
+    }
+
+    /// Waits `pause` after the last chunk before ending the reply, so the
+    /// peer has read every chunk before a reset can discard what it has
+    /// not read yet.
+    pub fn then_after(self, pause: Duration) -> Self {
+        Self { pause, ..self }
     }
 }
 
@@ -396,6 +407,9 @@ async fn write_reply(mut stream: TcpStream, reply: Reply) {
         {
             return;
         }
+    }
+    if !reply.pause.is_zero() {
+        tokio::time::sleep(reply.pause).await;
     }
     match reply.end {
         End::Close => {

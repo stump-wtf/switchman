@@ -1260,9 +1260,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_stream_that_breaks_after_commit_ends_without_a_fabricated_body() {
+        // The reset waits for the frames to have been read: a reset that
+        // overtakes them hides the content, nothing commits, and failing
+        // over to `b` is then the right answer.
         let (a, b) = pair(
             vec![Action::Reply(
-                Reply::stream(&[ROLE, CONTENT]).ending(End::Reset),
+                Reply::stream(&[ROLE, CONTENT])
+                    .ending(End::Reset)
+                    .then_after(std::time::Duration::from_millis(300)),
             )],
             vec![good_stream()],
         )
@@ -1578,6 +1583,7 @@ mod tests {
                     (std::time::Duration::from_millis(1500), DONE.to_vec()),
                 ],
                 end: End::Close,
+                pause: std::time::Duration::ZERO,
             })],
             vec![good_stream()],
         )
