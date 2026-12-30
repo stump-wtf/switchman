@@ -22,6 +22,9 @@
 # rolling release return 404 once the next one ships.
 # @joestump 12/28/2026 - Add the image job: build and scan on every pull
 #   request, publish latest and sha-<commit> from main only.
+# @review-agent 12/30/2026 - Prune the runner's Docker clutter before each
+#   heavy build; the shared daemon accumulates containers and build cache
+#   until a Rust build runs out of room (os error 28).
 name: ci
 
 on:
@@ -50,6 +53,24 @@ jobs:
           git fetch -q --depth=1 origin "${GITHUB_REF}" \
             || git fetch -q --depth=1 origin "${GITHUB_SHA}"
           git checkout -q --detach FETCH_HEAD
+      - name: Free runner disk
+        # The act_runner hosts share one Docker daemon; containers left behind
+        # by earlier jobs and the build cache pile up until a heavy Rust build
+        # runs out of room (os error 28 mid-compile). Prune them here. This
+        # job's own container is running and is left alone.
+        run: |
+          echo "disk before:"; df -h / 2>/dev/null || true
+          if [ ! -S /var/run/docker.sock ]; then echo "no docker socket"; exit 0; fi
+          ds() { curl -fsS --unix-socket /var/run/docker.sock "http://localhost$1"; }
+          ds "/system/df" 2>/dev/null | tr ',' '\n' | grep -iE 'Space|Size' | head -12 || true
+          for id in $(ds "/images/json" 2>/dev/null | grep -o '"Id":"sha256:[^"]*"' | cut -d'"' -f4 | sort -u); do
+            curl -fsS -X DELETE --unix-socket /var/run/docker.sock "http://localhost/images/$id" >/dev/null 2>&1 || true
+          done
+          for id in $(ds "/containers/json?all=1&filters=%7B%22status%22%3A%5B%22exited%22%2C%22created%22%5D%7D" 2>/dev/null | grep -o '"Id":"[^"]*"' | cut -d'"' -f4); do
+            curl -fsS -X DELETE --unix-socket /var/run/docker.sock "http://localhost/containers/$id?force=1" >/dev/null 2>&1 || true
+          done
+          curl -fsS -X POST --unix-socket /var/run/docker.sock "http://localhost/build/prune" >/dev/null 2>&1 || true
+          echo "disk after:"; df -h / 2>/dev/null || true
       - name: Install rustfmt and clippy
         run: rustup component add rustfmt clippy
       - run: make lint
@@ -67,6 +88,24 @@ jobs:
           git fetch -q --depth=1 origin "${GITHUB_REF}" \
             || git fetch -q --depth=1 origin "${GITHUB_SHA}"
           git checkout -q --detach FETCH_HEAD
+      - name: Free runner disk
+        # The act_runner hosts share one Docker daemon; containers left behind
+        # by earlier jobs and the build cache pile up until a heavy Rust build
+        # runs out of room (os error 28 mid-compile). Prune them here. This
+        # job's own container is running and is left alone.
+        run: |
+          echo "disk before:"; df -h / 2>/dev/null || true
+          if [ ! -S /var/run/docker.sock ]; then echo "no docker socket"; exit 0; fi
+          ds() { curl -fsS --unix-socket /var/run/docker.sock "http://localhost$1"; }
+          ds "/system/df" 2>/dev/null | tr ',' '\n' | grep -iE 'Space|Size' | head -12 || true
+          for id in $(ds "/images/json" 2>/dev/null | grep -o '"Id":"sha256:[^"]*"' | cut -d'"' -f4 | sort -u); do
+            curl -fsS -X DELETE --unix-socket /var/run/docker.sock "http://localhost/images/$id" >/dev/null 2>&1 || true
+          done
+          for id in $(ds "/containers/json?all=1&filters=%7B%22status%22%3A%5B%22exited%22%2C%22created%22%5D%7D" 2>/dev/null | grep -o '"Id":"[^"]*"' | cut -d'"' -f4); do
+            curl -fsS -X DELETE --unix-socket /var/run/docker.sock "http://localhost/containers/$id?force=1" >/dev/null 2>&1 || true
+          done
+          curl -fsS -X POST --unix-socket /var/run/docker.sock "http://localhost/build/prune" >/dev/null 2>&1 || true
+          echo "disk after:"; df -h / 2>/dev/null || true
       - run: make test
 
   verify:
@@ -82,6 +121,24 @@ jobs:
           git fetch -q --depth=1 origin "${GITHUB_REF}" \
             || git fetch -q --depth=1 origin "${GITHUB_SHA}"
           git checkout -q --detach FETCH_HEAD
+      - name: Free runner disk
+        # The act_runner hosts share one Docker daemon; containers left behind
+        # by earlier jobs and the build cache pile up until a heavy Rust build
+        # runs out of room (os error 28 mid-compile). Prune them here. This
+        # job's own container is running and is left alone.
+        run: |
+          echo "disk before:"; df -h / 2>/dev/null || true
+          if [ ! -S /var/run/docker.sock ]; then echo "no docker socket"; exit 0; fi
+          ds() { curl -fsS --unix-socket /var/run/docker.sock "http://localhost$1"; }
+          ds "/system/df" 2>/dev/null | tr ',' '\n' | grep -iE 'Space|Size' | head -12 || true
+          for id in $(ds "/images/json" 2>/dev/null | grep -o '"Id":"sha256:[^"]*"' | cut -d'"' -f4 | sort -u); do
+            curl -fsS -X DELETE --unix-socket /var/run/docker.sock "http://localhost/images/$id" >/dev/null 2>&1 || true
+          done
+          for id in $(ds "/containers/json?all=1&filters=%7B%22status%22%3A%5B%22exited%22%2C%22created%22%5D%7D" 2>/dev/null | grep -o '"Id":"[^"]*"' | cut -d'"' -f4); do
+            curl -fsS -X DELETE --unix-socket /var/run/docker.sock "http://localhost/containers/$id?force=1" >/dev/null 2>&1 || true
+          done
+          curl -fsS -X POST --unix-socket /var/run/docker.sock "http://localhost/build/prune" >/dev/null 2>&1 || true
+          echo "disk after:"; df -h / 2>/dev/null || true
       - name: Install the Rust toolchain Verus is built against
         run: rustup toolchain install 1.100.1
       - name: Install Verus
@@ -131,6 +188,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Free runner disk
+        # This job runs on the host, which carries the Docker CLI; prune the
+        # daemon's stopped containers and build cache before building.
+        run: |
+          echo "disk before:"; df -h / 2>/dev/null || true
+          docker system df 2>/dev/null || true
+          docker system prune -af --volumes >/dev/null 2>&1 || true
+          echo "disk after:"; df -h / 2>/dev/null || true
       - uses: docker/setup-buildx-action@v3
       - name: Compute image tags
         id: meta
