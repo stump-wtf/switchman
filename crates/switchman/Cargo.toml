@@ -30,5 +30,6 @@ tracing.workspace = true
 
 [dev-dependencies]
 libc.workspace = true
+proptest.workspace = true
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tower.workspace = true
