@@ -6,6 +6,8 @@
 // check is proven to be able to fail.
 //
 // @joestump 12/28/2026 - Added for issue #17.
+// @joestump 12/29/2026 - Added `NotRepeatable`, the echo protocol for a
+//   request the shell must commit on sending (#23).
 // @joestump-agent 12/29/2026 - Each broken adapter is now matched to the
 //   check that must catch it, by its detail. `FailsAfterCommit` kept state,
 //   so the purity check caught it and the test passed with its own check
@@ -163,6 +165,45 @@ impl ProtocolAdapter for Echo {
             "echo-error": {"code": error.code, "message": error.message}
         }))
         .unwrap_or_default()
+    }
+}
+
+/// The echo protocol for a request that must not run twice, as a tool call
+/// must not: the same reading of requests and responses, and
+/// `safe_to_repeat` false, so the shell commits on sending.
+#[derive(Clone, Default)]
+pub struct NotRepeatable(pub Echo);
+
+impl ProtocolAdapter for NotRepeatable {
+    fn name(&self) -> &'static str {
+        "echo-once"
+    }
+
+    fn routes(&self) -> Vec<Route> {
+        self.0.routes()
+    }
+
+    fn read_request(&self, route: &Route, body: &[u8]) -> Result<Request, SwitchmanError> {
+        self.0.read_request(route, body).map(|request| Request {
+            safe_to_repeat: false,
+            ..request
+        })
+    }
+
+    fn read_frame(&self, status: u16, frame: &[u8]) -> Reading {
+        self.0.read_frame(status, frame)
+    }
+
+    fn read_body(&self, status: u16, body: &[u8]) -> Reading {
+        self.0.read_body(status, body)
+    }
+
+    fn rewrite(&self, body: &[u8], backend: &Backend) -> Result<Vec<u8>, SwitchmanError> {
+        self.0.rewrite(body, backend)
+    }
+
+    fn write_error(&self, error: &SwitchmanError) -> Vec<u8> {
+        self.0.write_error(error)
     }
 }
 

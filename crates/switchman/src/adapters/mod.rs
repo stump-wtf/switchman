@@ -22,6 +22,8 @@
 //   frame splitter and the classifier that gives each frame its effect.
 
 pub mod chat;
+// The contract tests run in the crate's tests alone.
+#[cfg(test)]
 pub mod contract;
 pub mod sse;
 #[cfg(test)]
@@ -113,6 +115,7 @@ pub struct RoleCount {
 impl RequestView {
     /// The role census as a span or a log spells it, such as
     /// `system:1,user:2`. Empty for a protocol without roles.
+    #[cfg(test)]
     pub fn census(&self) -> String {
         self.role_census
             .iter()
@@ -123,6 +126,7 @@ impl RequestView {
 
     /// Every string field, for the contract tests: none may hold content
     /// from the request.
+    #[cfg(test)]
     pub fn strings(&self) -> impl Iterator<Item = &str> {
         [self.model.as_deref(), self.session_key.as_deref()]
             .into_iter()
@@ -435,6 +439,7 @@ impl Registry {
     /// Runs the contract tests on every registered adapter, with the
     /// samples given for each. The result names every adapter that broke a
     /// rule and the rule it broke; an empty list means every adapter passed.
+    #[cfg(test)]
     pub fn check_contracts(
         &self,
         samples: impl Fn(&dyn ProtocolAdapter) -> contract::Samples,

@@ -223,6 +223,7 @@ fn line_end(buffer: &[u8], pos: usize, eof: bool) -> Option<usize> {
 /// Every frame of a whole stream, for a response already in hand. The
 /// frames are the ones `Splitter` gives back for the stream's bytes, last
 /// tail included.
+#[cfg(test)]
 pub fn split(stream: &[u8], limit: usize) -> Result<Vec<Vec<u8>>, FrameTooLarge> {
     let mut splitter = Splitter::new(limit);
     let mut frames = splitter.push(stream)?;
@@ -234,6 +235,7 @@ pub fn split(stream: &[u8], limit: usize) -> Result<Vec<Vec<u8>>, FrameTooLarge>
 
 /// The kind of one frame, from its bytes alone.
 // Governing: ADR-0002, SPEC-0005 REQ "SSE Response Parsing"
+#[cfg(test)]
 pub fn kind(frame: &[u8]) -> Kind {
     kind_of(data(frame).as_deref())
 }
@@ -479,6 +481,11 @@ data: [DONE]\n\n";
         let (frames, readings) = read(&[STREAM]);
         assert_eq!(frames.len(), 6);
         assert_eq!(readings, expected(), "{readings:?}");
+        assert_eq!(
+            frames,
+            fixture_frames(),
+            "cut as the whole-stream split cuts it"
+        );
         assert_eq!(
             frames.iter().map(|f| kind(f)).collect::<Vec<_>>(),
             vec![

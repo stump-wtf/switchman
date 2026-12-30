@@ -58,7 +58,7 @@ pub struct Config {
 }
 
 impl Config {
-    fn with_defaults() -> Self {
+    pub(crate) fn with_defaults() -> Self {
         Self {
             listen: "127.0.0.1:8080".to_string(),
             auth: Auth::default(),

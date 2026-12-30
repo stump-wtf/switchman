@@ -7,20 +7,18 @@
 //!   listening, mounts the adapters' routes behind the transport's controls
 //!   and serves through the shared accept loop (#20).
 
+mod adapters;
 mod config;
 mod observability;
+mod proxy;
 mod server;
 #[path = "tracing.rs"]
 mod spans;
+mod state;
+#[cfg(test)]
+mod testing;
 mod transport;
-// The proxy handler (#23) drives this client; until it lands the module
-// is exercised by its own tests against a real listener.
-#[allow(dead_code)]
 mod upstream;
-// The registry mounts the adapters' routes in the transport; the response
-// effects half is read by the proxy handler (#23) alone.
-#[allow(dead_code)]
-mod adapters;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -127,11 +125,24 @@ async fn serve(
     if let Some(handle) = &metrics {
         observability::spawn_upkeep(handle.clone());
     }
-    // No protocol adapter is compiled in yet: the chat adapter lands with
-    // #21. The controls are in place for every route one will declare, and
-    // until the proxy handler of #23 exists, a request that passes them is
-    // answered `501 proxy_not_built` in its adapter's own format.
-    let registry = adapters::Registry::new(Vec::new()).expect("no adapters cannot conflict");
+    // Governing: SPEC-0005 REQ "Protocol Adapter Framework"
+    //
+    // The chat adapter is the first real one. A request that passes the
+    // controls goes to the proxy handler, which routes it to a backend.
+    let registry = match adapters::Registry::new(vec![Box::new(adapters::chat::Chat)]) {
+        Ok(registry) => registry,
+        Err(err) => {
+            tracing::error!(error = %err, "could not register the protocol adapters");
+            return Err(std::io::Error::other(err.to_string()));
+        }
+    };
+    let proxy = match proxy::Proxy::new(&config) {
+        Ok(proxy) => proxy,
+        Err(err) => {
+            tracing::error!(error = %err, "could not build the upstream client");
+            return Err(std::io::Error::other("could not build the upstream client"));
+        }
+    };
     let settings = transport::Settings::new(
         config
             .auth
@@ -144,7 +155,7 @@ async fn serve(
     let router = server::router(
         &config.metrics.path,
         metrics,
-        transport::routes(&registry, settings, Arc::new(transport::ProxyNotBuilt)),
+        transport::routes(&registry, settings, Arc::new(proxy)),
     );
     let listener = tokio::net::TcpListener::bind(&config.listen).await?;
     info!(listen = %listener.local_addr()?.to_string(), "listening");

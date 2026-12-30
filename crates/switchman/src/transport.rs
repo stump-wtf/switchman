@@ -14,8 +14,11 @@
 //
 // @joestump 12/29/2026 - Added for issue #20: the controls, the accept loop
 //   from the house serving pattern (header timeout, drain deadline), the
-//   security headers, and `ProxyNotBuilt`, the answer until proxying lands
-//   in #23.
+//   and the security headers. Until #23 a request that passed them was
+//   answered `501 proxy_not_built`.
+// @joestump 12/29/2026 - `Accepted` carries the client's headers, which the
+//   proxy handler (#23) forwards to the backend by exclusion, and the
+//   `501 proxy_not_built` answer is gone with it.
 // @review-agent 12/30/2026 - `bears_token` refuses an empty configured
 //   token instead of comparing two empty strings and accepting `Bearer `.
 //   `routes` mounts each path once, because two adapters sharing a path
@@ -53,49 +56,22 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 /// kills a container 10 s after asking it to stop.
 const DRAIN: Duration = Duration::from_secs(8);
 
-/// The stable code of the error that says the proxy is not built yet.
-pub const PROXY_NOT_BUILT: &str = "proxy_not_built";
-
-/// What a request that passed the controls carries to the proxy. Nothing
-/// reads the fields until the proxy handler of #23; `ProxyNotBuilt` only
-/// needs the adapter.
-#[allow(dead_code)]
+/// What a request that passed the controls carries to the proxy.
 pub struct Accepted {
     pub route: Route,
     /// What the adapter read from the body: the content-free view and the
     /// bytes for the classifiers and the backend.
     pub request: crate::adapters::Request,
     pub adapter: Arc<dyn ProtocolAdapter>,
+    /// The client's headers, which the shared upstream client forwards by
+    /// exclusion.
+    pub headers: HeaderMap,
 }
 
 /// What receives a request once the controls have passed. The transport
 /// owns HTTP; this owns everything from the first upstream attempt on.
 pub trait Dispatch: Send + Sync + 'static {
     fn dispatch(&self, accepted: Accepted) -> Pin<Box<dyn Future<Output = Response> + Send>>;
-}
-
-/// Answers every request with `501 proxy_not_built` in the adapter's own
-/// format, until the proxy handler of #23 replaces it. No backend is built
-/// and none is contacted.
-pub struct ProxyNotBuilt;
-
-impl Dispatch for ProxyNotBuilt {
-    fn dispatch(&self, accepted: Accepted) -> Pin<Box<dyn Future<Output = Response> + Send>> {
-        let error = SwitchmanError::new(
-            StatusCode::NOT_IMPLEMENTED.as_u16(),
-            PROXY_NOT_BUILT,
-            "switchman does not proxy yet",
-        );
-        let body = accepted.adapter.write_error(&error);
-        Box::pin(async move {
-            (
-                StatusCode::NOT_IMPLEMENTED,
-                [(header::CONTENT_TYPE, "application/json")],
-                body,
-            )
-                .into_response()
-        })
-    }
 }
 
 /// The token and the two limits, as the controls read them.
@@ -246,7 +222,7 @@ async fn deliver(State(state): State<ControlState>, request: Request) -> Respons
     let Some(matched) = request.extensions().get::<Matched>().cloned() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let (_parts, body) = request.into_parts();
+    let (parts, body) = request.into_parts();
     let Ok(permit) = Arc::clone(&state.settings.in_flight).try_acquire_owned() else {
         return refused(
             &matched,
@@ -287,6 +263,7 @@ async fn deliver(State(state): State<ControlState>, request: Request) -> Respons
         route: matched.route,
         request,
         adapter: Arc::clone(&matched.adapter),
+        headers: parts.headers,
     });
     let response = response.await;
     let (parts, body) = response.into_parts();
@@ -994,11 +971,35 @@ mod tests {
         let _ = stop;
     }
 
+    /// A dispatch that answers every request with `501 proxy_not_built` in
+    /// the adapter's own format, as the shell did before the proxy handler
+    /// of #23 landed.
+    struct NotBuilt;
+
+    impl Dispatch for NotBuilt {
+        fn dispatch(&self, accepted: Accepted) -> Pin<Box<dyn Future<Output = Response> + Send>> {
+            let error = SwitchmanError::new(
+                StatusCode::NOT_IMPLEMENTED.as_u16(),
+                "proxy_not_built",
+                "switchman does not proxy yet",
+            );
+            let body = accepted.adapter.write_error(&error);
+            Box::pin(async move {
+                (
+                    StatusCode::NOT_IMPLEMENTED,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    body,
+                )
+                    .into_response()
+            })
+        }
+    }
+
     #[tokio::test]
     async fn the_501_is_written_in_the_adapters_own_format() {
         let registry = Registry::new(vec![Box::new(Echo::new())]).unwrap();
         let settings = Settings::new(None, 8_388_608, 256);
-        let dispatch = Arc::new(ProxyNotBuilt);
+        let dispatch = Arc::new(NotBuilt);
         let router = crate::server::router("/metrics", None, routes(&registry, settings, dispatch));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
