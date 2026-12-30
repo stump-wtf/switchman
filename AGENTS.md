@@ -12,7 +12,8 @@ This file covers only what is specific to switchman. Project-wide agent rules
 failover state machine in the core, and a binary that serves health, readiness
 and a Prometheus scrape with JSON logs, behind an accept loop that speaks
 HTTP/1.1 and HTTP/2 and applies the inbound controls to every route an
-adapter declares (none is compiled in yet). The proxy, CEL policy,
+adapter declares (the chat adapter's request half is compiled in, and the
+binary registers no adapter yet). The proxy, CEL policy,
 classification and OpenTelemetry export are unbuilt; the README's "What it
 will do" list is intent, not behaviour. `otel.endpoint` is a config setting nothing reads yet.
 

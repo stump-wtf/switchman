@@ -8,9 +8,10 @@ small config file, no database, no admin console.
 failover state machine, health and readiness endpoints, JSON logs, a
 Prometheus scrape, and the inbound controls for every route a protocol
 adapter declares: bearer token, the `Origin` rule, the body size limit, the
-in-flight cap and security headers, on HTTP/1.1 and HTTP/2 alike. No adapter
-is compiled in yet, and routing, policy, classification, tracing and the
-proxy itself land in later changes, so nothing is proxied yet.
+in-flight cap and security headers, on HTTP/1.1 and HTTP/2 alike. The chat
+adapter's request half is compiled in but not registered yet, and routing,
+policy, classification, tracing and the proxy itself land in later changes,
+so nothing is proxied yet.
 
 ## What it will do
 
