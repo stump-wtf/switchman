@@ -79,7 +79,7 @@ SWITCHMAN_LISTEN=0.0.0.0:8080 switchman --check-config
 
 ```sh
 switchman                     # serve on 127.0.0.1:8080
-SWITCHMAN_LISTEN=0.0.0.0:9000 switchman
+SWITCHMAN_LISTEN=0.0.0.0:9000 SWITCHMAN_AUTH__TOKEN=... switchman
 ```
 
 On the listen address it serves:
@@ -112,8 +112,12 @@ it panics reading the auxiliary vector for the process metrics.
 
 ```sh
 make image            # switchman:dev
-docker run --rm -p 8080:8080 switchman:dev
+docker run --rm -p 8080:8080 -e SWITCHMAN_AUTH__TOKEN=secret switchman:dev
 ```
+
+The image listens on `0.0.0.0:8080`, and the server refuses a non-loopback bind
+without `auth.token`, so the container exits at startup unless a token is
+given. Pass one with `-e SWITCHMAN_AUTH__TOKEN=...`, as above.
 
 The image has no shell, so it defines no Docker `HEALTHCHECK`; probe
 `/healthz` over HTTP from your orchestrator.
@@ -123,7 +127,8 @@ lint, test and the secret scan pass. The image is public, so pulling it needs
 no login:
 
 ```sh
-docker run --rm -p 8080:8080 gitea.stump.rocks/stump.wtf/switchman:latest
+docker run --rm -p 8080:8080 -e SWITCHMAN_AUTH__TOKEN=secret \
+  gitea.stump.rocks/stump.wtf/switchman:latest
 ```
 
 | Tag | Moves |

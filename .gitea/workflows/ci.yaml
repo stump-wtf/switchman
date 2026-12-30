@@ -162,8 +162,17 @@ jobs:
           SMOKE: switchman-smoke-${{ gitea.run_id }}
           # Pinned for the same reason as the scanner below.
           PROBE: busybox:1.37.0
+        # The image listens on 0.0.0.0:8080 and the server refuses a
+        # non-loopback bind without auth.token, so the smoke container needs
+        # a token to start. Generated per run, so no credential sits here.
+        #
+        # @review-prism-flash 12/30/2026 - Added the token; without one the
+        #   image exits at startup with the loopback refusal and the smoke
+        #   test times out.
         run: |
-          docker run -d --name "${SMOKE}" "${SCAN}" >/dev/null
+          TOKEN="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+          docker run -d --name "${SMOKE}" \
+            -e "SWITCHMAN_AUTH__TOKEN=${TOKEN}" "${SCAN}" >/dev/null
           trap 'docker rm -f "${SMOKE}" >/dev/null 2>&1 || true' EXIT
           for attempt in 1 2 3 4 5 6 7 8 9 10; do
             sleep 1
