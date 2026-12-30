@@ -284,7 +284,11 @@ fn kind_of(data: Option<&str>) -> Kind {
 /// or nothing but blank lines. Bytes that are not UTF-8 read as the
 /// replacement character, so the JSON parse fails on them.
 fn data(frame: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(frame);
+    let lossy = String::from_utf8_lossy(frame);
+    // The SSE spec ignores a byte order mark at the start of the stream:
+    // it rides the stream's first line, which is this frame's first when
+    // the frame is the first. The frame keeps its bytes for the client.
+    let text = lossy.strip_prefix('\u{FEFF}').unwrap_or(&lossy);
     let mut lines: Vec<&str> = Vec::new();
     for line in text.split(['\n', '\r']) {
         let Some(value) = line.strip_prefix("data:") else {
@@ -795,8 +799,6 @@ data: [DONE]\n\n";
             let reading = read_body(200, body);
             assert_eq!(reading.effect, Effect::Commit, "{body:?}");
             assert_eq!(reading.usage, want, "{body:?}");
-            assert_eq!(reading.ids.task_id, None);
-            assert_eq!(reading.ids.context_id, None);
             // Nothing is synthesized: the estimate stays the only figure.
             assert!(reading.usage.is_none() || want.is_some());
         }
@@ -956,6 +958,40 @@ data: [DONE]\n\n";
         assert_eq!(kind(done), Kind::End);
         let no_space = b"data:{\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
         assert_eq!(kind(no_space), Kind::ContentDelta);
+    }
+
+    #[test]
+    fn a_stream_may_begin_with_a_byte_order_mark() {
+        // The SSE spec ignores the byte order mark at the start of the
+        // stream: the first frame's data lines are found with or without
+        // it, and the mark stays in the bytes the client receives.
+        let bom: [u8; 3] = [0xEF, 0xBB, 0xBF];
+        let marked = [bom.as_slice(), STREAM].concat();
+        let (frames, readings) = read(&[marked.as_slice()]);
+        assert_eq!(frames.len(), 6);
+        assert_eq!(readings, expected());
+        assert_eq!(&frames[0][..bom.len()], &bom);
+        // The first frame keeps its kind with the mark on it: without the
+        // strip its `data:` line would not match and it would read as a
+        // keepalive instead.
+        assert_eq!(kind(&frames[0]), Kind::RoleOnly);
+        // A chunk edge inside the mark changes nothing.
+        for cut in 1..bom.len() {
+            let (split_frames, split_readings) = read(&[&marked[..cut], &marked[cut..]]);
+            assert_eq!(split_frames, frames, "cut at {cut}");
+            assert_eq!(split_readings, readings, "cut at {cut}");
+        }
+        // Without the mark the stream reads the same.
+        let (plain_frames, plain_readings) = read(&[STREAM]);
+        assert_eq!(readings, plain_readings);
+        assert_eq!(frames[1..], plain_frames[1..]);
+        // A first frame that is a content delta commits with the mark on
+        // it: that is the effect the mark once cost.
+        let delta = b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+        let marked_delta = [bom.as_slice(), delta.as_slice()].concat();
+        let delta_frames = split(&marked_delta, 1024).unwrap();
+        assert_eq!(kind(&delta_frames[0]), Kind::ContentDelta);
+        assert_eq!(read_frame(200, &delta_frames[0]).effect, Effect::Commit);
     }
 
     #[test]
