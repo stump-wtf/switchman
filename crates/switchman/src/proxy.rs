@@ -1768,7 +1768,9 @@ mod tests {
         // the chunk reaches the client, in order, none dropped at commit.
         let all = joined(&[ROLE, CONTENT, DONE]);
         let (a, b) = pair(
-            vec![Action::Reply(Reply::new(200, &all))],
+            vec![Action::Reply(Reply::stream_in_one_chunk(&[
+                ROLE, CONTENT, DONE,
+            ]))],
             vec![good_stream()],
         )
         .await;

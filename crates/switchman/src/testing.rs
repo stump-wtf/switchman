@@ -113,6 +113,23 @@ impl Reply {
         }
     }
 
+    /// The frames delivered as one chunk, closed cleanly. Use when several
+    /// frames must share a single read, so the splitter gives them back
+    /// from one `push` and the ones after the commit ride along with it.
+    pub fn stream_in_one_chunk(frames: &[&[u8]]) -> Self {
+        let mut body = Vec::new();
+        for frame in frames {
+            body.extend_from_slice(frame);
+        }
+        Self {
+            status: 200,
+            headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+            chunks: vec![(Duration::ZERO, body)],
+            end: End::Close,
+            pause: Duration::ZERO,
+        }
+    }
+
     pub fn with(self, name: &str, value: &str) -> Self {
         Self {
             headers: self
