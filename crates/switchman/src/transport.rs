@@ -18,9 +18,11 @@
 //   in #23.
 // @review-agent 12/30/2026 - `bears_token` refuses an empty configured
 //   token instead of comparing two empty strings and accepting `Bearer `.
+//   `routes` mounts each path once, because two adapters sharing a path
+//   between two methods panicked axum at startup.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     io,
     pin::Pin,
@@ -139,9 +141,18 @@ struct ControlState {
 // Governing: ADR-0008, SPEC-0005 REQ "Shared HTTP Transport"
 pub fn routes(registry: &Registry, settings: Settings, dispatch: Arc<dyn Dispatch>) -> Router {
     let mut router = Router::new();
+    // One mount per path. `any` covers every method, and `controls` is what
+    // refuses a method no adapter declares on that path; a second
+    // `route(path, any(..))` for the same path panics in axum ("Cannot merge
+    // two `MethodRouter`s that both have a fallback"), which the registry
+    // happily allows: two adapters sharing a path between a `POST` and a
+    // `PUT` declare two different routes.
+    let mut mounted: HashSet<&str> = HashSet::new();
     for adapter in registry.adapters() {
         for route in adapter.routes() {
-            router = router.route(route.path, any(deliver));
+            if mounted.insert(route.path) {
+                router = router.route(route.path, any(deliver));
+            }
         }
     }
     let state = ControlState::new(registry, settings, dispatch);
@@ -896,6 +907,91 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status().as_u16(), 404);
+    }
+
+    /// Two adapters may share a path as long as their methods differ, which
+    /// the registry allows; mounting the path twice panics in axum, so the
+    /// transport mounts each path once and lets the controls pick the method.
+    #[tokio::test]
+    async fn two_adapters_sharing_one_path_serve_their_own_methods() {
+        let seen = Arc::new(Seen::default());
+        let registry = Registry::new(vec![
+            Box::new(Echo {
+                name: "poster",
+                routes: vec![Route {
+                    method: Method::Post,
+                    path: "/shared",
+                }],
+            }),
+            Box::new(Echo {
+                name: "putter",
+                routes: vec![Route {
+                    method: Method::Put,
+                    path: "/shared",
+                }],
+            }),
+        ])
+        .unwrap();
+        let settings = Settings::new(None, 8_388_608, 256);
+        let router = crate::server::router(
+            "/metrics",
+            None,
+            routes(
+                &registry,
+                settings,
+                Arc::new(TestDispatch { seen: seen.clone() }),
+            ),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            serve(listener, router, async move {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+        });
+        let client = http1();
+        let (status, _) = status_and_text(
+            client
+                .post(url(&address, "/shared"))
+                .body(ECHO)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let (status, text) = status_and_text(
+            client
+                .put(url(&address, "/shared"))
+                .body(ECHO)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, 200, "{text}");
+        let seen = seen.requests();
+        assert_eq!(seen.len(), 2, "both methods reached their adapter");
+        assert_eq!(
+            (seen[0].0.method, seen[0].0.path),
+            (Method::Post, "/shared")
+        );
+        assert_eq!((seen[1].0.method, seen[1].0.path), (Method::Put, "/shared"));
+        // A method nobody declares on the shared path is still a `404`.
+        let (status, _) = status_and_text(
+            client
+                .patch(url(&address, "/shared"))
+                .body(ECHO)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, 404);
+        let _ = stop;
     }
 
     #[tokio::test]
