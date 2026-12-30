@@ -111,7 +111,7 @@ impl ProtocolAdapter for Echo {
         let Ok(json) = serde_json::from_slice::<serde_json::Value>(frame) else {
             return Reading::new(Effect::Neutral);
         };
-        let mut reading = match json.get("kind").and_then(|v| v.as_str()) {
+        match json.get("kind").and_then(|v| v.as_str()) {
             Some("delta") => Reading::new(Effect::Commit),
             Some("error") => Reading::new(Effect::Fail),
             Some("end") => {
@@ -132,11 +132,7 @@ impl ProtocolAdapter for Echo {
                 reading
             }
             _ => Reading::new(Effect::Neutral),
-        };
-        if let Some(task) = json.get("task").and_then(|v| v.as_str()) {
-            reading.ids.task_id = Some(task.to_string());
         }
-        reading
     }
 
     fn read_body(&self, status: u16, body: &[u8]) -> Reading {
@@ -395,7 +391,7 @@ pub fn samples() -> Samples {
             ),
             frame(
                 200,
-                serde_json::json!({"kind": "end", "task": "t9", "usage": [12, 3, 15]}),
+                serde_json::json!({"kind": "end", "usage": [12, 3, 15]}),
             ),
         ],
         backend: Backend {
@@ -407,8 +403,6 @@ pub fn samples() -> Samples {
                 upstream: Some("echo-small-v2".to_string()),
                 context_length: None,
             }],
-            agent: None,
-            forward_authorization: false,
         },
         is_own_error: |body| {
             serde_json::from_slice::<serde_json::Value>(body)

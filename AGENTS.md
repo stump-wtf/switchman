@@ -2,7 +2,7 @@
 
 switchman is a lightweight LLM router for homelab users running local,
 open-source models (vLLM, Ollama, llama.cpp): one binary, a small TOML file,
-no database, no admin console. It routes `/v1/chat`, MCP and A2A traffic to
+no database, no admin console. It routes `/v1/chat` traffic to
 backends with a CEL policy layer and an OpenTelemetry trace of every decision.
 
 This file covers only what is specific to switchman. Project-wide agent rules
@@ -24,7 +24,7 @@ README's "What it will do" list is intent beyond that, not behaviour.
   failover state machine. Today it holds only the failover machine, and its
   single dependency is `vstd`.
 - `crates/switchman`: the shell. The binary: `tokio` + `axum` HTTP and SSE,
-  classifiers, protocol clients, configuration, tracing. Its files today: the
+  classifiers, the chat protocol client, configuration, tracing. Its files today: the
   CLI (`src/main.rs`), configuration (`src/config.rs`), logging and metrics
   (`src/observability.rs`), the router (`src/server.rs`), the inbound half of
   the shared transport (`src/transport.rs`): the accept loop with its header
@@ -160,8 +160,7 @@ the config path.
 - Settings that parse but cannot be used are rejected in `validate`, so
   `--check-config` catches them too: an unknown `log.level`, an unusable
   `metrics.path`, a zero where only a positive value works, a router that is
-  not built, and a backend that is duplicated, has a bad URL, has no model,
-  or sets `forward_authorization` without `agent` or beside `api_key`. A
+  not built, and a backend that is duplicated, has a bad URL or has no model. A
   backend's error names it, as `backends[<name>]: ...`.
 - `Secret` wraps `auth.token` and a backend's `api_key`. Its `Debug` and
   `Serialize` print `SECRET_PLACEHOLDER`, and its `Deserialize` takes a
