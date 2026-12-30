@@ -264,8 +264,8 @@ pub struct Model {
     pub context_length: Option<u64>,
 }
 
-/// One upstream: a model server, or an A2A agent through a gateway.
-// Governing: SPEC-0006 REQ "Backends"; ADR-0010
+/// One upstream: a model server.
+// Governing: SPEC-0006 REQ "Backends"
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Backend {
@@ -279,11 +279,6 @@ pub struct Backend {
     /// The models the backend serves.
     #[serde(default)]
     pub models: Vec<Model>,
-    /// The A2A agent this backend serves. Unset means a chat backend.
-    pub agent: Option<String>,
-    /// Forward the client's `Authorization` header instead of an `api_key`.
-    #[serde(default)]
-    pub forward_authorization: bool,
 }
 
 /// OpenTelemetry export. `SWITCHMAN_OTEL__ENABLED`,
@@ -508,19 +503,8 @@ fn validate_backends(backends: &[Backend]) -> Result<(), Box<figment::Error>> {
                 backend.url
             )));
         }
-        if backend.agent.is_none() && backend.models.is_empty() {
+        if backend.models.is_empty() {
             return Err(fault("a chat backend needs at least one model".to_string()));
-        }
-        if backend.forward_authorization && backend.agent.is_none() {
-            return Err(fault(
-                "forward_authorization needs agent: only an A2A backend may receive the client's token"
-                    .to_string(),
-            ));
-        }
-        if backend.forward_authorization && backend.api_key.is_some() {
-            return Err(fault(
-                "api_key and forward_authorization are both set; choose one credential".to_string(),
-            ));
         }
         if let Some(key) = &backend.api_key
             && reqwest::header::HeaderValue::from_str(&format!("Bearer {}", key.expose())).is_err()
@@ -941,16 +925,12 @@ pub(crate) mod tests {
         )
         .expect("example resolves");
         let names: Vec<&str> = config.backends.iter().map(|b| b.name.as_str()).collect();
-        assert_eq!(names, ["gpu-0", "gpu-1", "research"]);
+        assert_eq!(names, ["gpu-0", "gpu-1"]);
         let gpu0 = &config.backends[0];
         assert_eq!(gpu0.models[0].name, "qwen4-35b-a3b");
         assert_eq!(gpu0.models[0].upstream.as_deref(), Some("qwen4-35b-a3b"));
         assert_eq!(gpu0.models[0].context_length, Some(131_072));
-        assert!(gpu0.api_key.is_some() && !gpu0.forward_authorization);
-        let research = &config.backends[2];
-        assert_eq!(research.agent.as_deref(), Some("research"));
-        assert!(research.forward_authorization && research.api_key.is_none());
-        assert!(research.models.is_empty());
+        assert!(gpu0.api_key.is_some());
     }
 
     #[test]
@@ -990,22 +970,6 @@ pub(crate) mod tests {
                 backend("gpu-0", "url = \"http://127.0.0.1:8001/v1\""),
                 "gpu-0",
                 "needs at least one model",
-            ),
-            (
-                backend(
-                    "gpu-0",
-                    "url = \"http://127.0.0.1:8001/v1\"\nmodels = [{ name = \"m\" }]\nforward_authorization = true",
-                ),
-                "gpu-0",
-                "forward_authorization needs agent",
-            ),
-            (
-                backend(
-                    "research",
-                    "url = \"https://a2a.example/agents/x/research\"\nagent = \"research\"\napi_key = \"k\"\nforward_authorization = true",
-                ),
-                "research",
-                "choose one credential",
             ),
         ];
         for (text, name, fault) in cases {
@@ -1067,7 +1031,7 @@ pub(crate) mod tests {
     fn http_urls_are_recognised() {
         for good in [
             "http://127.0.0.1:8001/v1",
-            "https://a2a.stump.rocks/agents/kagent/research",
+            "https://example.com/v1",
             "http://llm",
             "http://[::1]:8001",
         ] {
@@ -1075,7 +1039,7 @@ pub(crate) mod tests {
         }
         for bad in [
             "",
-            "a2a.stump.rocks",
+            "example.com",
             "http://",
             "http://host:abc/",
             "http://u:p@h/",

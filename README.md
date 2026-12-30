@@ -25,8 +25,8 @@ proxy itself land in later changes, so nothing is proxied yet.
 - **Fail over** between backends only until the attempt commits: when the
   backend's answer begins, or as soon as a request that must not run twice is
   sent. After that errors pass through.
-- **Understand** the protocols it proxies: `/v1/chat`, MCP (tool capability)
-  and A2A (agent skills).
+- **Understand** the one protocol it proxies: the OpenAI-compatible
+  `/v1/chat` protocol.
 
 ## Configuration
 
@@ -51,7 +51,7 @@ silently ignored. A complete, commented file is in
 | `breaker` | `failures`, `open_seconds` |
 | `session` | `headers`, `ttl_seconds`, `max_entries`, `spill_in_flight` |
 | `otel` | `enabled`, `endpoint` (OTLP/JSON, default `http://127.0.0.1:4318`), `span_filter` (which spans are exported) |
-| `backends` | One `[[backends]]` table per upstream: `name`, `url`, optional `api_key` and `agent`, `forward_authorization`, and `models` |
+| `backends` | One `[[backends]]` table per upstream: `name`, `url`, optional `api_key`, and `models` |
 
 Without `auth.token` the binary serves loopback addresses only: a `listen`
 such as `0.0.0.0:9000` without a token is refused at startup with one line

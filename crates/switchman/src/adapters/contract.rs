@@ -236,10 +236,8 @@ pub fn check(adapter: &dyn ProtocolAdapter, samples: &Samples) -> Vec<Violation>
                             && request.view.stream == expected.stream
                             && request.view.message_count == expected.message_count
                             && request.view.tool_count == expected.tool_count
-                            && request.view.method == expected.method
-                            && request.view.tool == expected.tool
-                            && request.view.task_id == expected.task_id
-                            && request.view.context_id == expected.context_id
+                            && request.view.tool_names == expected.tool_names
+                            && request.view.role_census == expected.role_census
                             && request.view.session_key == expected.session_key;
                         if !same {
                             fail(

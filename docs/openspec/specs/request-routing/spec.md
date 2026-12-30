@@ -34,20 +34,18 @@ upstream connection, SSE parsing and clocks.
 
 Before the router runs, the core SHALL leave out every configured backend that:
 
-- does not serve the request's protocol, the agent or MCP server it names, or, for a chat request, the request's `model`, reason `not_served`; a chat backend serves a model when the model is in its `models` ([SPEC-0006](../configuration/spec.md));
-- is not the backend that holds the task or context the request belongs to, reason `affinity`;
+- does not serve the request's `model`, reason `not_served`; a backend serves a model when the model is in its `models` ([SPEC-0006](../configuration/spec.md));
 - policy does not permit ([SPEC-0002](../policy-evaluation/spec.md)), reason `policy`;
 - the snapshot reports unavailable, reason `unavailable`;
-- is known to lack the tool that an MCP tool call names, reason `missing_tool`;
 - is known to have a context shorter than the request's token estimate, reason `context_length`.
 
 This SHALL apply whichever router is configured, and the router SHALL receive only the
-backends that remain. An unknown capability MUST NOT make a backend ineligible: an MCP
-backend whose tool listing failed has unknown tools. Every backend left out SHALL be
+backends that remain. An unknown capability MUST NOT make a backend ineligible: a model
+configured without `context_length` has an unknown one. Every backend left out SHALL be
 recorded on the trace with its reason.
 
-The tools that a chat request defines run on the client. They MUST NOT be compared with a
-tool listing and MUST NOT make a backend ineligible.
+The tools that a chat request defines run on the client. They MUST NOT make a backend
+ineligible.
 
 When no backend remains, the candidate list is empty, and the request SHALL end in `Done`
 with a terminal error that names each backend and its reason. No attempt is made. For a
@@ -59,30 +57,20 @@ chat request the client's error then depends on the reasons: `404` with code
 A chat request that names no `model` MUST be rejected with `400` before policy runs. No
 backend is contacted.
 
-#### Scenario: An idle backend that lacks the tool
+#### Scenario: A backend with an unknown context length
 
-- **WHEN** least-in-flight is configured, an MCP client calls a tool, `a` is idle but its tool listing lacks that tool, and `b` lists it and has two requests in flight
-- **THEN** the candidate list is `[b]` and the trace records `a` with reason `missing_tool`
-
-#### Scenario: A backend without a tool listing
-
-- **WHEN** an MCP client calls a tool and the tool listing of `a` could not be fetched
+- **WHEN** a chat request arrives and the `context_length` of its model is not configured on `a`
 - **THEN** `a` stays eligible
 
 #### Scenario: A coding agent brings its own tools
 
-- **WHEN** a chat request defines the tools `bash` and `read_file`, and no backend lists either
+- **WHEN** a chat request defines the tools `bash` and `read_file`
 - **THEN** no backend is left out because of them
 
 #### Scenario: A backend whose breaker is open
 
 - **WHEN** `a` has no requests in flight because its circuit breaker is open, and `b` has three
 - **THEN** the candidate list is `[b]` with every built-in router
-
-#### Scenario: Request for a task on an unavailable backend
-
-- **WHEN** a request names a task that `a` holds, `a` is unavailable and `b` serves the same agent
-- **THEN** the request fails with `a` as `unavailable` and `b` as `affinity`, and `b` is not contacted
 
 #### Scenario: No eligible backend
 
@@ -141,7 +129,7 @@ The binary SHALL ship five built-in routers, exactly one of which is used per re
 - **static priority**: candidates in configured order.
 - **least-latency (EWMA)**: backends without observations first, then the others in ascending order of the exponentially weighted moving average of latency held in the snapshot. An observation is the time from the start of an attempt to its first content. An attempt without content is not observed, even if it committed.
 - **least-in-flight**: candidates in ascending order of the in-flight count in the snapshot.
-- **capability match**: backends known to have what the request needs first, then backends whose capability is unknown. What it needs is the context length and, for an MCP tool call, the tool.
+- **capability match**: backends known to have what the request needs first, then backends whose capability is unknown. What it needs is the context length.
 - **cost-aware**: candidates in ascending order of the cost weight configured for each backend. The weight is whatever the operator assigns it to mean, such as VRAM occupied or tokens per second.
 
 Every router SHALL resolve ties in static priority order. When no router is named, static
@@ -167,7 +155,7 @@ as not implemented.
 
 #### Scenario: Capability match prefers a known backend
 
-- **WHEN** an MCP client calls a tool, the tool listing of `a` could not be fetched and `b` lists the tool
+- **WHEN** the `context_length` of the request's model is unknown on `a`, and known to be long enough on `b`
 - **THEN** the capability match router returns `[b, a]`
 
 #### Scenario: Cost-aware orders by weight
@@ -339,7 +327,7 @@ state. The cause of the commit SHALL be recorded on the trace.
 
 #### Scenario: Content after a commit on sending
 
-- **WHEN** a tool call committed to `a` when it was sent, and the first content of the response then arrives
+- **WHEN** a request that is not safe to repeat committed to `a` when it was sent, and the first content of the response then arrives
 - **THEN** the state stays `Committed(a)` and the trace gives `sending` as the cause
 
 ### Requirement: Commit on First Content
@@ -385,15 +373,9 @@ frames, forward them in order at commit and discard them on failover (ADR-0002).
 ### Requirement: Commit on an Error Answer
 
 An upstream error status or error frame received before commit SHALL be an attempt failure,
-unless the adapter reads it as the backend's own answer, such as a JSON-RPC error that
-rejects the request. For a chat request, `400`, `413` and `422` are the backend's answer
+unless the adapter reads it as the backend's own answer. For a chat request, `400`, `413` and `422` are the backend's answer
 and every other non-`2xx` status is a failure ([SPEC-0005](../protocol-adapters/spec.md),
 "Chat Error Statuses"). An answer SHALL commit the attempt and reach the client unchanged.
-
-#### Scenario: Agent rejects the request
-
-- **WHEN** a client asks agent backend `a` for a task, `a` answers with status `400` and a JSON-RPC error that the adapter reads as an answer, and `b` is the next candidate
-- **THEN** the machine commits to `a`, the client receives that error and `b` is not contacted
 
 #### Scenario: Chat backend rejects the request
 
@@ -407,9 +389,8 @@ and every other non-`2xx` status is a failure ([SPEC-0005](../protocol-adapters/
 
 ### Requirement: Commit on Sending When Not Safe to Repeat
 
-The adapter says for each request whether it is safe to repeat. A request that is not, such
-as an A2A message or an MCP tool call, may already have had its effect when the connection
-breaks. For such a request the shell SHALL commit the attempt when it starts to send the
+The adapter says for each request whether it is safe to repeat. A request that is not
+may already have had its effect when the connection breaks. For such a request the shell SHALL commit the attempt when it starts to send the
 request on an established connection, before the first byte is sent. A backend that cannot be
 connected to is an attempt failure as usual.
 
@@ -417,15 +398,15 @@ After this commit nothing is held back, every failure goes to the client, and th
 MUST NOT be sent again, to any backend. When the backend fails before it has answered, the
 client SHALL receive an error in its protocol's format.
 
-#### Scenario: Tool server dies while the tool runs
+#### Scenario: Backend closes the connection after the request was sent
 
-- **WHEN** a tool call that is not safe to repeat was sent to `a`, `a` closes the connection without an answer, `b` is the next candidate and retries are left
-- **THEN** the client receives an error, `b` is not contacted, and the tool was started once
+- **WHEN** a request that is not safe to repeat was sent to `a`, `a` closes the connection without an answer, `b` is the next candidate and retries are left
+- **THEN** the client receives an error, `b` is not contacted, and the request was sent once
 
-#### Scenario: Tool server refuses the connection
+#### Scenario: Backend refuses the connection
 
-- **WHEN** the same call finds that `a` refuses the connection
-- **THEN** the attempt on `a` failed before commit and the call is sent to `b`
+- **WHEN** the same request finds that `a` refuses the connection
+- **THEN** the attempt on `a` failed before commit and the request is sent to `b`
 
 ### Requirement: Committed Backend Never Changes
 
@@ -561,9 +542,6 @@ contacting a backend. `/metrics` is not defined here.
 |--------|------|------|-------------|
 | POST | /v1/chat/completions | Required | OpenAI-compatible proxy, streaming and non-streaming |
 | GET | /v1/models | Required | The models the configured backends serve. Answered from configuration, so no backend is contacted |
-| POST | /a2a/{agent} | Required | A2A, JSON-RPC binding |
-| GET | /a2a/{agent}/.well-known/agent-card.json | Required | The agent's card |
-| POST | /mcp/{server} | Required | MCP, Streamable HTTP |
 | GET | /healthz | Public | Process liveness; contacts no backend |
 
 `GET /v1/models` is a route of the chat adapter. It MUST require the token exactly as
@@ -582,7 +560,7 @@ contacting a backend. `/metrics` is not defined here.
 
 #### Scenario: Unknown path
 
-- **WHEN** a client requests `/v1/completions`, or `/a2a/x` when no backend serves an agent `x`
+- **WHEN** a client requests `/v1/completions` or `/v1/embeddings`
 - **THEN** the proxy responds `404`
 
 ### Requirement: Error Handling Standards
@@ -617,7 +595,7 @@ setting of [SPEC-0006](../configuration/spec.md).
 
 | Endpoint | Auth | Justification |
 |----------|------|---------------|
-| Every route of a protocol adapter | Required when a token is configured; otherwise loopback-only | Spends local compute, reaches backends, and can start agents and tools |
+| Every route of a protocol adapter | Required when a token is configured; otherwise loopback-only | Spends local compute and reaches backends |
 | GET /healthz | Public | Liveness probe; returns only `ok`, contacts no backend |
 
 When no token is configured the proxy MUST refuse to start on a non-loopback bind
@@ -659,7 +637,7 @@ Every route that accepts a body MUST reject bodies over a configured limit with 
 
 ### CSRF Protection
 
-The proxy sets no cookies, and a browser does not attach the bearer token on its own. Without a token, though, any web page the user opens can send a request to a loopback address, and that request could start a tool. The proxy MUST therefore reject requests with an `Origin` header it does not allow ([SPEC-0005](../protocol-adapters/spec.md)).
+The proxy sets no cookies, and a browser does not attach the bearer token on its own. Without a token, though, any web page the user opens can send a request to a loopback address, and that request would reach a backend and spend local compute. The proxy MUST therefore reject requests with an `Origin` header it does not allow ([SPEC-0005](../protocol-adapters/spec.md)).
 
 ### Redirect Validation
 

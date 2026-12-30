@@ -65,9 +65,9 @@ Why ordered candidates separate routing from the failover state machine:
 
 A router sees eligible backends only. Before it runs, the core leaves out every backend
 that policy does not permit (ADR-0004), that is unavailable, that is known to lack the
-context length the request needs or the tool an MCP call names (ADR-0008), or that does
+context length the request needs (ADR-0008), or that does
 not serve the request's protocol or model. The tools a chat
-request defines are not checked: the client runs them. These checks do not depend on
+request defines are not checked: the client runs them, not the backend. These checks do not depend on
 the router: exactly one router runs per request, so a check that lived in one of them
 would be missing from the others, and least-in-flight would offer an idle backend that
 cannot serve the request.
@@ -82,7 +82,7 @@ Built-in routers:
   give requests that arrive together the same first candidate
 * cost-aware: order by token cost, using the cost data the protocol layer supplies
 * capability match: put backends known to have the required capability first (for
-  example, an MCP backend whose tool listing contains the called tool), ahead of
+  example, a backend that is known to have the context length the prompt needs), ahead of
   backends whose capability is unknown
 
 The pluggability mechanism is a trait implemented by these built-ins and registered as
