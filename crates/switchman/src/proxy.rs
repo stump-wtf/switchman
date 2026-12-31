@@ -241,14 +241,14 @@ impl Proxy {
                     //   remembered, so the next request of the session is
                     //   routed to it. A request that names no session records
                     //   no pin.
-                    if let Some(session_key) = core_view.session_key.as_ref() {
-                        if let Some(index) = machine.backend_index() {
-                            self.state.record_pin(
-                                (core_view.model.clone(), session_key.clone()),
-                                index,
-                                crate::state::now_millis(),
-                            );
-                        }
+                    if let Some(session_key) = core_view.session_key.as_ref()
+                        && let Some(index) = machine.backend_index()
+                    {
+                        self.state.record_pin(
+                            (core_view.model.clone(), session_key.clone()),
+                            index,
+                            crate::state::now_millis(),
+                        );
                     }
                     return self.answer(handed, reservation, &machine, attempt_number, &adapter);
                 }
