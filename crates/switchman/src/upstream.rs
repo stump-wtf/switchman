@@ -851,7 +851,11 @@ mod tests {
     fn connect_timeout_to_a_non_routable_address_is_connect_timed_out() {
         // A non-routable address: the SYN goes unanswered, so the connect
         // bound must end the attempt. Sandboxes with no route to it fail
-        // fast instead; there only a connect variant can be asserted.
+        // fast instead; there only a connect variant can be asserted. A
+        // sandbox whose egress is a transparent proxy that answers every
+        // connection has no route failure at all: the connect succeeds and
+        // the proxy's answer arrives, so there only the attempt not timing
+        // out holds.
         let routing = Routing {
             connect_timeout_seconds: 1,
             ..Routing::default()
@@ -862,33 +866,49 @@ mod tests {
             .build()
             .expect("runtime");
         let start = Instant::now();
-        let err = runtime
-            .block_on(client.send(
-                &backend("http://10.255.255.1:81".to_string()),
-                Method::GET,
-                "/",
-                &HeaderMap::new(),
-                Vec::new(),
-            ))
-            .expect_err("a non-routable address fails");
-        if start.elapsed() >= Duration::from_millis(900) {
-            assert!(
-                matches!(err, UpstreamError::ConnectTimedOut { .. }),
-                "{err}"
-            );
-        } else {
-            // No route to the address in this sandbox: it failed before the
-            // timeout could fire, so only the connect classification holds.
-            eprintln!("no route to 10.255.255.1 here; asserting a connect variant only");
-            assert!(
-                matches!(
-                    err,
-                    UpstreamError::ConnectFailed { .. } | UpstreamError::ConnectTimedOut { .. }
-                ),
-                "{err}"
-            );
+        let outcome = runtime.block_on(client.send(
+            &backend("http://10.255.255.1:81".to_string()),
+            Method::GET,
+            "/",
+            &HeaderMap::new(),
+            Vec::new(),
+        ));
+        match outcome {
+            Err(err) => {
+                if start.elapsed() >= Duration::from_millis(900) {
+                    assert!(
+                        matches!(err, UpstreamError::ConnectTimedOut { .. }),
+                        "{err}"
+                    );
+                } else {
+                    // No route to the address in this sandbox: it failed before the
+                    // timeout could fire, so only the connect classification holds.
+                    eprintln!("no route to 10.255.255.1 here; asserting a connect variant only");
+                    assert!(
+                        matches!(
+                            err,
+                            UpstreamError::ConnectFailed { .. }
+                                | UpstreamError::ConnectTimedOut { .. }
+                        ),
+                        "{err}"
+                    );
+                }
+                assert_eq!(err.backend(), "test-backend");
+            }
+            Ok(response) => {
+                // The egress proxy in front of this sandbox answered the
+                // connect, so the attempt completed inside the connect
+                // bound and no timeout fired.
+                eprintln!("egress proxy answered here; the connect did not time out");
+                assert!(
+                    start.elapsed() < Duration::from_secs(routing.connect_timeout_seconds),
+                    "the attempt finished outside the connect bound: {:?}",
+                    start.elapsed()
+                );
+                let debug = format!("{response:?}");
+                assert!(debug.contains("test-backend"), "{debug}");
+            }
         }
-        assert_eq!(err.backend(), "test-backend");
     }
 
     #[test]
