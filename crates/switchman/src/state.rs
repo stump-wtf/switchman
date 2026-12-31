@@ -199,15 +199,12 @@ impl Shared {
         //   stands on the router's list.
         expire(&mut inner.pins, now, self.ttl_millis);
         enforce_limit(&mut inner.pins, self.max_entries);
-        let pinned = view
-            .session_key
-            .as_ref()
-            .and_then(|key| {
-                inner
-                    .pins
-                    .get(&(view.model.clone(), key.clone()))
-                    .map(|pin| BackendId { index: pin.backend })
-            });
+        let pinned = view.session_key.as_ref().and_then(|key| {
+            inner
+                .pins
+                .get(&(view.model.clone(), key.clone()))
+                .map(|pin| BackendId { index: pin.backend })
+        });
         let (candidates, pin) =
             session::apply_pin(candidates, pinned, &snapshot, self.spill_in_flight);
         let rejections = rejected

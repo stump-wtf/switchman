@@ -90,8 +90,13 @@ mod tests {
         expire(&mut table, 10_000, 1_000);
         // 10_000 - 9_500 = 500 <= 1_000: kept. 10_000 - 8_999 = 1_001 > 1_000:
         // dropped. The boundary (exactly the TTL) is kept.
-        assert_eq!(table.get(&("qwen".into(), "fresh".into())).map(|p| p.backend), Some(0));
-        assert!(table.get(&("qwen".into(), "stale".into())).is_none());
+        assert_eq!(
+            table
+                .get(&("qwen".into(), "fresh".into()))
+                .map(|p| p.backend),
+            Some(0)
+        );
+        assert!(!table.contains_key(&("qwen".into(), "stale".into())));
     }
 
     #[test]
@@ -113,9 +118,12 @@ mod tests {
         ]);
         enforce_limit(&mut table, 2);
         assert_eq!(table.len(), 2);
-        assert!(table.get(&("qwen".into(), "a".into())).is_none(), "oldest order dropped");
-        assert!(table.get(&("qwen".into(), "b".into())).is_some());
-        assert!(table.get(&("qwen".into(), "c".into())).is_some());
+        assert!(
+            !table.contains_key(&("qwen".into(), "a".into())),
+            "oldest order dropped"
+        );
+        assert!(table.contains_key(&("qwen".into(), "b".into())));
+        assert!(table.contains_key(&("qwen".into(), "c".into())));
     }
 
     #[test]
@@ -131,11 +139,11 @@ mod tests {
         enforce_limit(&mut table, 1);
         assert_eq!(table.len(), 1);
         assert!(
-            table.get(&("qwen".into(), "a".into())).is_some(),
+            table.contains_key(&("qwen".into(), "a".into())),
             "the larger order was recorded later, so it stays"
         );
         assert!(
-            table.get(&("qwen".into(), "b".into())).is_none(),
+            !table.contains_key(&("qwen".into(), "b".into())),
             "the smaller order was recorded first, so it is dropped"
         );
     }
