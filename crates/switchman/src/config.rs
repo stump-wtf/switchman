@@ -472,6 +472,10 @@ fn validate(mut config: Config) -> Result<Config, Box<figment::Error>> {
         ("breaker.open_seconds", config.breaker.open_seconds),
         ("session.ttl_seconds", config.session.ttl_seconds),
         ("session.max_entries", config.session.max_entries as u64),
+        (
+            "session.spill_in_flight",
+            u64::from(config.session.spill_in_flight),
+        ),
     ] {
         if value == 0 {
             return Err(at(key, "must be at least 1".to_string()));
@@ -745,6 +749,10 @@ pub(crate) mod tests {
             ),
             ("SWITCHMAN_BREAKER__FAILURES", "breaker.failures"),
             ("SWITCHMAN_SESSION__TTL_SECONDS", "session.ttl_seconds"),
+            (
+                "SWITCHMAN_SESSION__SPILL_IN_FLIGHT",
+                "session.spill_in_flight",
+            ),
         ] {
             let err = load_with_env(key, "0").unwrap_err().to_string();
             assert!(
