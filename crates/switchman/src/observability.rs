@@ -119,6 +119,19 @@ pub fn builder() -> PrometheusBuilder {
         .expect("static buckets")
 }
 
+/// The recorder handle shared by the tests: the recorder is global, so the
+/// first test that needs one installs it and the rest share it.
+//
+// @joestump-agent 12/31/2026 - Added for issue #25: the proxy tests scrape
+//   the pin outcomes through the same handle the server tests use.
+#[cfg(test)]
+pub fn shared_handle() -> PrometheusHandle {
+    static HANDLE: std::sync::OnceLock<PrometheusHandle> = std::sync::OnceLock::new();
+    HANDLE
+        .get_or_init(|| builder().install_recorder().expect("recorder"))
+        .clone()
+}
+
 /// Refreshes the exporter and the process gauges until the runtime shuts
 /// down. Upkeep folds recorded samples into their histograms; without it they
 /// pile up in memory between scrapes.

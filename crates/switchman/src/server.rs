@@ -121,8 +121,6 @@ fn method_label(method: &Method) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::OnceLock;
-
     use axum::{
         body::{Body, to_bytes},
         extract::Request,
@@ -133,14 +131,7 @@ mod tests {
 
     /// The recorder is global, so the tests share one.
     fn handle() -> PrometheusHandle {
-        static HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
-        HANDLE
-            .get_or_init(|| {
-                crate::observability::builder()
-                    .install_recorder()
-                    .expect("recorder")
-            })
-            .clone()
+        crate::observability::shared_handle()
     }
 
     async fn text(response: Response) -> (StatusCode, String) {

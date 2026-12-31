@@ -14,6 +14,8 @@
 
 use std::collections::HashMap;
 
+use switchman_core::session::PinOutcome;
+
 /// The key of a pin: the model the request names and the session header's
 /// value. One pin per model, so a session that uses two models carries two
 /// pins, one for each.
@@ -56,6 +58,21 @@ pub fn enforce_limit(pins: &mut HashMap<Key, Pin>, max_entries: usize) {
             }
             None => break,
         }
+    }
+}
+
+/// The pin outcome as the metric label carries it, in the spec's lowercase:
+/// `new`, `kept`, `spilled` or `unavailable`.
+// Governing: SPEC-0001 REQ "Session Pinning"
+//
+// @joestump-agent 12/31/2026 - Added for issue #25: the label of the
+//   `switchman_session_pins_total` counter, one series per outcome.
+pub fn outcome_label(outcome: PinOutcome) -> &'static str {
+    match outcome {
+        PinOutcome::New => "new",
+        PinOutcome::Kept => "kept",
+        PinOutcome::Spilled => "spilled",
+        PinOutcome::Unavailable => "unavailable",
     }
 }
 

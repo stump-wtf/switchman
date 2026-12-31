@@ -128,6 +128,15 @@ impl Proxy {
         let rejections = routed.rejections;
         let mut skipped = routed.skipped;
         let pin = routed.pin;
+        // Governing: SPEC-0001 REQ "Session Pinning"
+        //
+        // @joestump-agent 12/31/2026 - Every routed request counts its pin
+        //   outcome, labelled by the outcome alone, never by the session.
+        counter!(
+            "switchman.session.pins_total",
+            "outcome" => crate::session::outcome_label(pin)
+        )
+        .increment(1);
         let mut machine = routed.machine;
         let mut reservation = routed.reservation;
         let mut failures: Vec<(String, String)> = Vec::new();
@@ -209,6 +218,21 @@ impl Proxy {
                             reservation.as_mut().expect("checked above"),
                             AttemptResult::Failed,
                         );
+                        // Governing: SPEC-0001 REQ "Session Pinning"
+                        //
+                        // @joestump-agent 12/31/2026 - The attempt committed
+                        //   on sending, so the pin is written to the backend
+                        //   that committed, as it is on the handed path: the
+                        //   next request of the session stays where it landed.
+                        if let Some(session_key) = core_view.session_key.as_ref()
+                            && let Some(index) = machine.backend_index()
+                        {
+                            self.state.record_pin(
+                                (core_view.model.clone(), session_key.clone()),
+                                index,
+                                crate::state::now_millis(),
+                            );
+                        }
                         break;
                     }
                     machine.step(Event::UpstreamError);
@@ -2095,5 +2119,231 @@ mod tests {
         // Hanging up ends `a`'s stream and releases its reservation.
         drop(held);
         harness.released().await;
+    }
+
+    /// A handle for the captured log lines: every write lands in the same
+    /// buffer, which the test reads once the request is done.
+    #[derive(Clone)]
+    struct LogCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("log capture lock")
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_keeps_its_pin_when_its_backend_is_a_little_busier() {
+        // `spill_in_flight` is 2, so a backend one request ahead of the least
+        // busy one still keeps the session: the wait is shorter than the
+        // re-prefill. `a` commits the first request and holds its stream open,
+        // leaving it one ahead, and the next request of the session still goes
+        // to `a` rather than spilling to `b`.
+        let (a, b) = pair(
+            vec![
+                Action::Reply(Reply::stream(&[ROLE, CONTENT]).ending(End::HoldOpen)),
+                good_stream(),
+            ],
+            vec![good_stream()],
+        )
+        .await;
+        let mut config = chat_config(&a, &b);
+        config.session.spill_in_flight = 2;
+        let harness = Harness::start(vec![Box::new(Chat)], config).await;
+        let mut held = harness
+            .post(
+                "/v1/chat/completions",
+                &body(true),
+                &[("x-session-id", "s1")],
+            )
+            .await;
+        assert_eq!(held.status().as_u16(), 200);
+        let _first = held.chunk().await.unwrap().unwrap();
+        until("a holds the session's request in flight", || {
+            harness.state.in_flight() == vec![1, 0]
+        })
+        .await;
+        // The pin is on `a`, and `a` is only one ahead of `b`, below the
+        // threshold of 2, so the session is kept on `a`.
+        let response = harness
+            .post(
+                "/v1/chat/completions",
+                &body(true),
+                &[("x-session-id", "s1")],
+            )
+            .await;
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(bytes_of(response).await, joined(&[ROLE, CONTENT, DONE]));
+        assert_eq!(a.requests().len(), 2, "a kept the session");
+        assert_eq!(b.requests().len(), 0, "b was never contacted");
+        // Hanging up ends `a`'s held stream.
+        drop(held);
+        harness.released().await;
+    }
+
+    #[tokio::test]
+    async fn a_pin_is_unavailable_when_its_backend_is_left_out() {
+        // `a` commits the first request of the session, so the pin is on `a`.
+        // The next request carries no session: `a` is tried first, fails
+        // before commit, and the one failure opens `a`'s breaker. The request
+        // fails over to `b`, which commits. The request after that carries the
+        // session again: `a` is left out because its breaker is open, so the
+        // pin is unavailable, the list stands with `b` alone, and `b` serves.
+        let (a, b) = pair(vec![good_stream(), Action::Reset], vec![good_stream()]).await;
+        let mut config = chat_config(&a, &b);
+        config.breaker.failures = 1;
+        let handle = crate::observability::shared_handle();
+        let harness = Harness::start(vec![Box::new(Chat)], config).await;
+        let response = harness
+            .post(
+                "/v1/chat/completions",
+                &body(true),
+                &[("x-session-id", "s1")],
+            )
+            .await;
+        assert_eq!(response.status().as_u16(), 200);
+        let _ = bytes_of(response).await;
+        assert_eq!((a.requests().len(), b.requests().len()), (1, 0));
+        let response = harness.post("/v1/chat/completions", &body(true), &[]).await;
+        assert_eq!(response.status().as_u16(), 200);
+        let _ = bytes_of(response).await;
+        assert_eq!((a.requests().len(), b.requests().len()), (2, 1));
+        let response = harness
+            .post(
+                "/v1/chat/completions",
+                &body(true),
+                &[("x-session-id", "s1")],
+            )
+            .await;
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(bytes_of(response).await, joined(&[ROLE, CONTENT, DONE]));
+        assert_eq!(
+            (a.requests().len(), b.requests().len()),
+            (2, 2),
+            "b served the third request while a's breaker was open"
+        );
+        harness.released().await;
+        // The outcome of the third request is counted as unavailable.
+        let scrape = handle.render();
+        assert!(
+            scrape.contains("switchman_session_pins_total")
+                && scrape.contains("outcome=\"unavailable\""),
+            "{scrape}"
+        );
+    }
+
+    #[tokio::test]
+    async fn each_model_of_a_session_has_its_own_pin() {
+        // Both backends serve both models. The session's first request, for
+        // `qwen`, fails over to `b`, which commits, so `qwen` is pinned to `b`.
+        // The next request, for `llama`, has no pin of its own yet and commits
+        // on `a`, so `llama` is pinned to `a`. The requests after that follow
+        // their own model's pin: `qwen` to `b` and `llama` to `a`.
+        let (a, b) = pair(
+            vec![
+                Action::Reply(Reply::stream(&[ROLE]).ending(End::Reset)),
+                good_stream(),
+            ],
+            vec![good_stream()],
+        )
+        .await;
+        let config = test_config(
+            vec![
+                a.config(&["qwen", "llama"], None),
+                b.config(&["qwen", "llama"], None),
+            ],
+            "static-priority",
+        );
+        let harness = Harness::start(vec![Box::new(Chat)], config).await;
+        let llama_body = body(true).replace("\"model\":\"qwen\"", "\"model\":\"llama\"");
+        // `qwen`, no pin yet: `a` is tried first and resets before commit, so
+        // the request fails over to `b`, which commits.
+        let response = harness
+            .post(
+                "/v1/chat/completions",
+                &body(true),
+                &[("x-session-id", "s1")],
+            )
+            .await;
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(bytes_of(response).await, joined(&[ROLE, CONTENT, DONE]));
+        // `llama`, no pin for this model yet: the list stands with `a` first,
+        // which commits.
+        let response = harness
+            .post(
+                "/v1/chat/completions",
+                &llama_body,
+                &[("x-session-id", "s1")],
+            )
+            .await;
+        assert_eq!(response.status().as_u16(), 200);
+        let _ = bytes_of(response).await;
+        // `qwen` again: its pin holds `b`, so `b` is tried first.
+        let response = harness
+            .post(
+                "/v1/chat/completions",
+                &body(true),
+                &[("x-session-id", "s1")],
+            )
+            .await;
+        assert_eq!(response.status().as_u16(), 200);
+        let _ = bytes_of(response).await;
+        // `llama` again: its pin holds `a`, so `a` is tried first.
+        let response = harness
+            .post(
+                "/v1/chat/completions",
+                &llama_body,
+                &[("x-session-id", "s1")],
+            )
+            .await;
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(bytes_of(response).await, joined(&[ROLE, CONTENT, DONE]));
+        // Each model followed its own pin: `a` served the two `llama`
+        // requests and the first `qwen` one, `b` the failover and the last
+        // `qwen` one.
+        assert_eq!((a.requests().len(), b.requests().len()), (3, 2));
+        harness.released().await;
+    }
+
+    #[tokio::test]
+    async fn the_raw_session_value_stays_out_of_the_logs() {
+        // A distinctive value, so a substring of it cannot collide with other
+        // text in the captured logs.
+        const RAW: &str = "sess-raw-7d2e9k-4e73";
+        // A buffer every log line lands in, readable after the request.
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let writer_buffer = std::sync::Arc::clone(&buffer);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || LogCapture(std::sync::Arc::clone(&writer_buffer)))
+            .finish();
+        tracing::subscriber::set_global_default(subscriber)
+            .expect("the log subscriber is set once per process");
+        let (a, b) = pair(vec![good_stream()], vec![good_stream()]).await;
+        let harness = Harness::start(vec![Box::new(Chat)], chat_config(&a, &b)).await;
+        let response = harness
+            .post(
+                "/v1/chat/completions",
+                &body(true),
+                &[("x-session-id", RAW)],
+            )
+            .await;
+        assert_eq!(response.status().as_u16(), 200);
+        let _ = bytes_of(response).await;
+        harness.released().await;
+        let logs = String::from_utf8_lossy(&buffer.lock().expect("log buffer")).into_owned();
+        assert!(logs.contains("routed"), "the request path logged: {logs}");
+        assert!(
+            !logs.contains(RAW),
+            "the raw session value is in no log line: {logs}"
+        );
     }
 }
