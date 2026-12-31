@@ -12,6 +12,7 @@ mod config;
 mod observability;
 mod proxy;
 mod server;
+mod session;
 #[path = "tracing.rs"]
 mod spans;
 mod state;

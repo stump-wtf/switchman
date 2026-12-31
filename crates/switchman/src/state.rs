@@ -19,12 +19,13 @@
 //   reservation guard.
 
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use switchman_core::{
-    failover::{Candidate, Event, FailoverState, Outcome},
+    failover::{BackendId, Candidate, Event, FailoverState, Outcome},
     guards::{
         self,
         breaker::{Breaker as CoreBreaker, Settings as BreakerSettings},
@@ -37,6 +38,7 @@ use switchman_core::{
 };
 
 use crate::config::{Backend, Breaker, Routing, Session};
+use crate::session::{Key, Pin, enforce_limit, expire};
 
 /// Retries are capped per candidate so a typo cannot turn into an
 /// unbounded number of attempts on one backend.
@@ -55,6 +57,12 @@ pub struct Shared {
     /// first one a request carries with a usable value names its session.
     // Governing: SPEC-0001 REQ "Session Pinning"
     pub session_headers: Vec<String>,
+    /// How long a pin lives after its last use, in millis.
+    // Governing: SPEC-0001 REQ "Session Pinning"
+    ttl_millis: u64,
+    /// Most pins the table holds before the least recently used is dropped.
+    // Governing: SPEC-0001 REQ "Session Pinning"
+    max_entries: usize,
     /// What the core's `least_in_flight` and `static_priority` are asked
     /// for, by the configured name.
     router: Router,
@@ -72,6 +80,11 @@ struct Inner {
     in_flight: Vec<u64>,
     /// One breaker per backend.
     breakers: Vec<CoreBreaker>,
+    /// The session pin table, keyed by (model, session header value).
+    // Governing: SPEC-0001 REQ "Session Pinning"
+    pins: HashMap<Key, Pin>,
+    /// A monotonic counter that orders pins by recency for the drop.
+    next_order: u64,
 }
 
 impl Shared {
@@ -100,10 +113,14 @@ impl Shared {
             },
             spill_in_flight: session.spill_in_flight as usize,
             session_headers: session.headers.clone(),
+            ttl_millis: session.ttl_seconds.saturating_mul(1000),
+            max_entries: session.max_entries,
             router,
             inner: Mutex::new(Inner {
                 in_flight: Vec::new(),
                 breakers: Vec::new(),
+                pins: HashMap::new(),
+                next_order: 0,
             }),
         }
     }
@@ -174,10 +191,25 @@ impl Shared {
         };
         // Governing: SPEC-0001 REQ "Session Pinning"
         //
-        // The pin table arrives with #25; until then no session has a pin
-        // and the router's list stands.
+        // @joestump-agent 12/30/2026 - The pin table lives here, inside the
+        //   one critical section. A session that names one of the configured
+        //   headers is pinned to the backend that last served it: the table
+        //   is expired and bounded, the pin is looked up, and the router's
+        //   list is reordered to prefer it. A request without a session key
+        //   stands on the router's list.
+        expire(&mut inner.pins, now, self.ttl_millis);
+        enforce_limit(&mut inner.pins, self.max_entries);
+        let pinned = view
+            .session_key
+            .as_ref()
+            .and_then(|key| {
+                inner
+                    .pins
+                    .get(&(view.model.clone(), key.clone()))
+                    .map(|pin| BackendId { index: pin.backend })
+            });
         let (candidates, pin) =
-            session::apply_pin(candidates, None, &snapshot, self.spill_in_flight);
+            session::apply_pin(candidates, pinned, &snapshot, self.spill_in_flight);
         let rejections = rejected
             .into_iter()
             .map(|r| (snapshot[r.backend.index].name.clone(), r.reason))
@@ -261,6 +293,29 @@ impl Shared {
         let now = now_millis();
         let mut inner = self.lock();
         reservation.settle(&mut inner, result, now, self.breaker);
+    }
+
+    /// Records or refreshes the pin of a session to the backend that served
+    /// it, inside the one critical section. The order counter is bumped so
+    /// the least-recently-used drop is deterministic even when two pins
+    /// share a last-use millisecond.
+    // Governing: SPEC-0001 REQ "Session Pinning"
+    //
+    // @joestump-agent 12/30/2026 - Added for issue #25.
+    pub fn record_pin(&self, key: Key, backend: usize, now: u64) {
+        let mut inner = self.lock();
+        expire(&mut inner.pins, now, self.ttl_millis);
+        inner.next_order = inner.next_order.saturating_add(1);
+        let order = inner.next_order;
+        inner.pins.insert(
+            key,
+            Pin {
+                backend,
+                last_used: now,
+                order,
+            },
+        );
+        enforce_limit(&mut inner.pins, self.max_entries);
     }
 
     /// The reservations held per backend, for a test that checks every

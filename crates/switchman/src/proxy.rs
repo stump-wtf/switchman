@@ -234,6 +234,22 @@ impl Proxy {
                         reservation.as_mut().expect("checked above"),
                         AttemptResult::Succeeded,
                     );
+                    // Governing: SPEC-0001 REQ "Session Pinning"
+                    //
+                    // @joestump-agent 12/30/2026 - The pin is recorded on
+                    //   commit: the backend that served the session is
+                    //   remembered, so the next request of the session is
+                    //   routed to it. A request that names no session records
+                    //   no pin.
+                    if let Some(session_key) = core_view.session_key.as_ref() {
+                        if let Some(index) = machine.backend_index() {
+                            self.state.record_pin(
+                                (core_view.model.clone(), session_key.clone()),
+                                index,
+                                crate::state::now_millis(),
+                            );
+                        }
+                    }
                     return self.answer(handed, reservation, &machine, attempt_number, &adapter);
                 }
             }
@@ -1975,5 +1991,109 @@ mod tests {
         // No configured header carried means no session.
         let headers = HeaderMap::new();
         assert_eq!(session_key(&headers, &names), None);
+    }
+
+    // Governing: SPEC-0001 REQ "Session Pinning"
+    //
+    // @joestump-agent 12/30/2026 - Added for issue #25: the pin table fed by
+    //   `record_pin` on commit and read by `route`, exercised end to end over
+    //   the real proxy so the lookup, the reorder and the recording are all
+    //   in one path.
+
+    #[tokio::test]
+    async fn a_session_is_pinned_to_the_backend_that_served_it() {
+        // `a` answers a role-only frame and then resets, so the first request
+        // fails over to `b`, which commits and serves the session. The pin is
+        // recorded on `b`, so the next request of the session is routed to `b`
+        // first even though `a` is the first candidate in config order.
+        let (a, b) = pair(
+            vec![Action::Reply(Reply::stream(&[ROLE]).ending(End::Reset))],
+            vec![good_stream()],
+        )
+        .await;
+        let harness = Harness::start(vec![Box::new(Chat)], chat_config(&a, &b)).await;
+        let response = harness
+            .post(
+                "/v1/chat/completions",
+                &body(true),
+                &[("x-session-id", "s1")],
+            )
+            .await;
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(bytes_of(response).await, joined(&[ROLE, CONTENT, DONE]));
+        harness.released().await;
+        assert_eq!(a.requests().len(), 1);
+        assert_eq!(b.requests().len(), 1);
+        // The second request carries the same session. The pin holds `b`, so
+        // `b` is tried first and `a` is never contacted again.
+        let response = harness
+            .post(
+                "/v1/chat/completions",
+                &body(true),
+                &[("x-session-id", "s1")],
+            )
+            .await;
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(bytes_of(response).await, joined(&[ROLE, CONTENT, DONE]));
+        harness.released().await;
+        assert_eq!(
+            a.requests().len(),
+            1,
+            "the pin holds b, so a is not retried"
+        );
+        assert_eq!(
+            b.requests().len(),
+            2,
+            "b served both requests of the session"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_busy_pinned_backend_spills_the_session_to_another() {
+        // `spill_in_flight` is 1, so a pinned backend one request ahead of the
+        // least busy one spills the session. `a` commits and holds its stream
+        // open, leaving it busy; the next request of the session spills to `b`.
+        let (a, b) = pair(
+            vec![Action::Reply(
+                Reply::stream(&[ROLE, CONTENT]).ending(End::HoldOpen),
+            )],
+            vec![good_stream()],
+        )
+        .await;
+        let mut config = chat_config(&a, &b);
+        config.session.spill_in_flight = 1;
+        let harness = Harness::start(vec![Box::new(Chat)], config).await;
+        let held = harness
+            .post(
+                "/v1/chat/completions",
+                &body(true),
+                &[("x-session-id", "s1")],
+            )
+            .await;
+        assert_eq!(held.status().as_u16(), 200);
+        let mut held = held;
+        // The held frame and the one that committed arrive together, and the
+        // commit records the pin on `a`, which keeps its request in flight.
+        let first = held.chunk().await.unwrap().unwrap();
+        assert_eq!(&first[..], joined(&[ROLE, CONTENT]).as_slice());
+        until("a holds the session's one request in flight", || {
+            harness.state.in_flight() == vec![1, 0]
+        })
+        .await;
+        // The pin is on `a`, but `a` is busy, so the session spills to `b`.
+        let response = harness
+            .post(
+                "/v1/chat/completions",
+                &body(true),
+                &[("x-session-id", "s1")],
+            )
+            .await;
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(bytes_of(response).await, joined(&[ROLE, CONTENT, DONE]));
+        assert_eq!(b.requests().len(), 1, "the session spilled to b");
+        assert_eq!(a.requests().len(), 1, "a served the first request");
+        // Hanging up ends `a`'s stream and releases its reservation.
+        drop(held);
+        harness.released().await;
     }
 }
