@@ -117,6 +117,10 @@ jobs:
   #
   # @joestump 12/28/2026 - Added with the publish from main.
   # @joestump 12/28/2026 - Publish amd64 only; the arm64 cross-compile failed.
+  # @joestump-agent 01/01/2027 - Build the arm64 half on pull requests too.
+  #   The Dockerfile on this branch picks the target from the build, but only
+  #   the publish step ever built arm64, so the cross-compile was first
+  #   exercised by the run that had to publish it (#34).
   image:
     name: image
     runs-on: ubuntu-latest
@@ -195,6 +199,19 @@ jobs:
         uses: docker://aquasec/trivy:0.76.2
         with:
           args: image --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 --format table gitea.stump.rocks/stump.wtf/switchman:scan-${{ gitea.run_id }}
+      # Buildx cannot load two platforms into the daemon, so the arm64 half is
+      # built and dropped: the step proves the cross-compile, not the image.
+      # It runs after the smoke test and the scan because it produces nothing
+      # they read: a cross-compile that breaks fails the job without hiding
+      # what they found.
+      - name: Build the arm64 half
+        if: gitea.event_name == 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/arm64
+          push: false
+          cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache
       # The per-run job token is refused by the container registry, so this
       # is the organisation's own.
       - name: Log in to the registry
