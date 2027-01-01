@@ -19,7 +19,7 @@ use std::{
     collections::VecDeque,
     net::SocketAddr,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -445,6 +445,13 @@ pub struct Harness {
     pub address: SocketAddr,
     pub state: Arc<Shared>,
     stop: Option<oneshot::Sender<()>>,
+    // @joestump-agent 12/30/2026 - Held for the harness's whole life so no
+    //   test can install a tracing dispatcher while a request runs here.
+    //   Installing or dropping one rebuilds tracing-core's process-wide
+    //   callsite interest cache against that thread's dispatcher, which made
+    //   the routing and attempt spans vanish from the traced test at random.
+    //   A test must drop a harness before starting another.
+    _tracing_lock: MutexGuard<'static, ()>,
 }
 
 impl Harness {
@@ -478,10 +485,16 @@ impl Harness {
             })
             .await;
         });
+        // Taken last, after the awaits above, so no guard is held across one;
+        // the harness serves nothing until the test's first request.
+        let tracing_lock = crate::spans::tests::GLOBAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Self {
             address,
             state,
             stop: Some(stop),
+            _tracing_lock: tracing_lock,
         }
     }
 

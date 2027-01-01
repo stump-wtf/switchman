@@ -60,8 +60,11 @@ const WARN_INTERVAL: Duration = Duration::from_secs(30);
 /// and REQ "Tracing Can Be Disabled Without Affecting Routing".
 pub fn init(otel: &crate::config::Otel) -> Result<Option<SdkTracerProvider>, InitError> {
     // W3C trace context is the propagator on every path, even with tracing
-    // off or an exporter that fails to build, so an inbound `traceparent`
-    // still joins the caller's trace and an outbound one carries it on.
+    // off or an exporter that fails to build, so an outbound attempt always
+    // carries a `traceparent`. Inbound context is not extracted yet: nothing
+    // reads the client's `traceparent`, so each request starts a new trace
+    // (whether to continue it is an open question in the decision-tracing
+    // design doc).
     opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
     if !otel.enabled {
         return Ok(None);
@@ -344,7 +347,7 @@ fn service_name(resource: &Resource) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Mutex;
 
     use super::*;
@@ -353,8 +356,19 @@ mod tests {
     use opentelemetry_sdk::trace::{InMemorySpanExporter, SimpleSpanProcessor};
     use tracing_subscriber::layer::SubscriberExt as _;
 
-    /// Serializes tests that touch the global text-map propagator.
-    static GLOBAL: Mutex<()> = Mutex::new(());
+    /// Serializes tests that register a tracing dispatcher or touch the global
+    /// text-map propagator. Dispatcher registration rebuilds tracing's
+    /// process-wide callsite cache, so parallel subscribers can otherwise
+    /// steal one another's spans.
+    pub(crate) static GLOBAL: Mutex<()> = Mutex::new(());
+
+    fn with_default<T, S>(subscriber: S, body: impl FnOnce() -> T) -> T
+    where
+        S: tracing::Subscriber + Send + Sync + 'static,
+    {
+        let _guard = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        tracing::subscriber::with_default(subscriber, body)
+    }
 
     /// An exporter that keeps the resource the SDK gives it, since
     /// `InMemorySpanExporter` stores it without exposing it.
@@ -399,7 +413,7 @@ mod tests {
         let tracer = provider.tracer(SERVICE_NAME);
         let subscriber =
             tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(tracer));
-        tracing::subscriber::with_default(subscriber, || {
+        with_default(subscriber, || {
             let span = tracing::info_span!("request");
             let _entered = span.enter();
         });
@@ -491,7 +505,7 @@ mod tests {
             span_filter,
             Some(tracing_opentelemetry::layer().with_tracer(tracer)),
         );
-        tracing::subscriber::with_default(subscriber, body);
+        with_default(subscriber, body);
         let spans = exporter.spans.get_finished_spans().expect("spans");
         let names = spans.iter().map(|span| span.name.to_string()).collect();
         provider.shutdown().expect("shutdown");
@@ -600,7 +614,7 @@ mod tests {
             &Otel::default().span_filter,
             Some(tracing_opentelemetry::layer().with_tracer(tracer)),
         );
-        tracing::subscriber::with_default(subscriber, || {
+        with_default(subscriber, || {
             let span = tracing::info_span!("request");
             let _entered = span.enter();
         });
@@ -797,7 +811,7 @@ mod tests {
         let tracer = provider.tracer(SERVICE_NAME);
         let subscriber =
             tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(tracer));
-        tracing::subscriber::with_default(subscriber, || {
+        with_default(subscriber, || {
             let span = tracing::info_span!("request");
             let _entered = span.enter();
         });
@@ -839,7 +853,7 @@ mod tests {
         let tracer = provider.tracer(SERVICE_NAME);
         let subscriber =
             tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(tracer));
-        let served = tracing::subscriber::with_default(subscriber, || {
+        let served = with_default(subscriber, || {
             let span = tracing::info_span!("request");
             let _entered = span.enter();
             "routed"

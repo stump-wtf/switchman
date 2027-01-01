@@ -26,6 +26,7 @@ opentelemetry_sdk.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 # The decision core: routing, the failover machine and the guard rules the
 # proxy handler drives (ADR-0001).
 switchman-core = { path = "../switchman-core" }
@@ -44,3 +45,5 @@ libc.workspace = true
 proptest.workspace = true
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tower.workspace = true
+# Test-only: rebuild tracing-core's callsite interest cache after installing a subscriber.
+tracing-core.workspace = true
