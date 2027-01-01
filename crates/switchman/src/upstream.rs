@@ -897,14 +897,11 @@ mod tests {
             }
             Ok(response) => {
                 // The egress proxy in front of this sandbox answered the
-                // connect, so the attempt completed inside the connect
-                // bound and no timeout fired.
+                // connect, so no timeout fired: the `Ok` is the assertion.
+                // The bound covers the connect phase only and a connected
+                // attempt may run past it, as the test above asserts, so a
+                // whole-send elapsed bound would only time the proxy.
                 eprintln!("egress proxy answered here; the connect did not time out");
-                assert!(
-                    start.elapsed() < Duration::from_secs(routing.connect_timeout_seconds),
-                    "the attempt finished outside the connect bound: {:?}",
-                    start.elapsed()
-                );
                 let debug = format!("{response:?}");
                 assert!(debug.contains("test-backend"), "{debug}");
             }
