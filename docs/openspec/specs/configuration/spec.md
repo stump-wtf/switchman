@@ -194,7 +194,7 @@ Environment variables mirror the schema, with `__` for nesting: `SWITCHMAN_LISTE
 
 ### Requirement: Keys for Session Pinning
 
-`session.headers` lists the request headers that can name a session, tried in order ([SPEC-0001](../request-routing/spec.md), "Session Pinning"). A client that sends another header is added by configuration, not by code. `session.ttl_seconds`, `session.max_entries` and `session.spill_in_flight` are the expiry, the size of the pin table and the spill threshold of that requirement.
+`session.headers` lists the request headers that can name a session, tried in order ([SPEC-0001](../request-routing/spec.md), "Session Pinning"). A client that sends another header is added by configuration, not by code. `session.ttl_seconds`, `session.max_entries` and `session.spill_in_flight` are the expiry, the size of the pin table and the spill threshold of that requirement. Each MUST be at least 1; a zero value fails at load with an error naming the key and saying `must be at least 1`.
 
 #### Scenario: Another client's header
 
