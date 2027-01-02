@@ -2,6 +2,7 @@
 status: proposed
 date: 2027-01-02
 decision-makers: [joestump]
+related: [ADR-0001, ADR-0003, ADR-0004, ADR-0007]
 ---
 
 # ADR-0010: OIDC authentication with group-to-model authorization
@@ -97,9 +98,10 @@ group = "switchman-family"
 models = ["llama3*"]
 ```
 
-* Patterns are suffix wildcards only (`prefix*`): a trailing `*` matches any
-  model whose name starts with the text before it; no other glob syntax, no
-  `?`, no character classes. A pattern without `*` matches exactly one model.
+* Patterns are prefix patterns (`prefix*`): a trailing `*` matches any model
+  whose name, as the client named it, starts with the text before it; no other
+  glob syntax, no `?`, no character classes. A pattern without `*` matches
+  exactly one model.
 * **Deny by default**: a token whose `groups` match no entry, or no group entry
   that matches the requested model, gets `403` with code `forbidden_model`. The
   client is told the model was forbidden, never which groups it lacks.
@@ -117,17 +119,20 @@ widen or accidentally allow a request the group gate already refused — the
 request view is simply never built for it. The deny reason is a span attribute
 on the request's trace (ADR-0007), like a policy deny.
 
-This split also keeps CEL simpler: an expression that wants group identity
-reads `request.auth` as it does today; it does not have to re-implement model
-allow-lists.
+This split also keeps CEL simpler: the gate owns model access, so no
+expression has to re-implement model allow-lists. An expression that wants the
+caller's identity reads `request.auth.identity`, the field ADR-0004's request
+view defines for it.
 
 ### Claims shape
 
-switchman reads exactly one claim: **`groups`**, an array of strings. Nothing
-else — no `email`, no `profile`, no `name`, no `sub` is persisted or logged.
-The token's subject is used only for the span attribute naming the caller.
-If `groups` is missing or not an array of strings, authentication fails: 401
-for a missing claim, since the token is unusable for authorization either way.
+switchman reads exactly one claim for authorization: **`groups`**, an array of
+strings; `iss`, `aud` and `exp` are read only to validate the token. No
+`email`, `profile` or `name` is read, and no claim is logged. The token's
+subject goes to one span attribute, `switchman.auth.identity`, which SPEC-0004
+reserves for exactly this, and nowhere else. If `groups` is missing or not an
+array of strings, authentication fails: 401 for a missing claim, since the
+token is unusable for authorization either way.
 
 ### Fail closed
 
@@ -146,8 +151,8 @@ New settings, on the existing ladder with the existing rules
 * `auth.mode`: list of `"static-token"` and/or `"oidc"`, default
   `["static-token"]`.
 * `auth.oidc.issuer`: the Pocket ID issuer URL. Required when `oidc` is in
-  `mode`; must be an https URL with no userinfo (validated like backend URLs
-  are).
+  `mode`; must be an https URL with no userinfo. Https only, which is stricter
+  than the backend URL check, which also accepts `http://`.
 * `auth.oidc.audience`: required with `oidc`.
 * `auth.oidc.model_groups`: the table above; required with `oidc` on a
   non-loopback bind — a remote-enabled server with no group table denies every
@@ -173,7 +178,7 @@ New settings, on the existing ladder with the existing rules
   allowed model, static token still honoured on a loopback bind and refused on
   a remote bind.
 
-## Consequences
+### Consequences
 
 * Good, because remote access is per-caller and revocable at the IdP — disable
   the Pocket ID user, or drop the LLDAP group, and access is gone without
@@ -208,6 +213,15 @@ New settings, on the existing ladder with the existing rules
   tokens from Pocket ID themselves.
 * No OpenBao integration in-process: the secret arrives as an environment
   variable like every other service secret.
+
+### Confirmation
+
+Not yet confirmed: nothing is built. When it is, confirmation comes from the
+"Authentication" paragraph of SPEC-0005 (protocol-adapters) and from the keys
+SPEC-0006 (configuration) names for the HTTP server, both of which this ADR
+amends, through the tests in Testing posture above. In a running proxy the
+`switchman.auth.identity` attribute of the request span (SPEC-0004) names the
+caller, and a deny carries its reason as a span attribute, like a policy deny.
 
 ## Pros and Cons of the Options
 
@@ -281,6 +295,12 @@ flowchart LR
 * ADR-0003 (configuration): the ladder every new key joins; ADR-0004 (CEL
   policy): the layer this gate runs before; ADR-0001 (pure core): where the
   group→models decision lives; ADR-0007 (tracing): the deny span attribute.
+* The specifications this ADR amends once implemented: SPEC-0005
+  (protocol-adapters), whose "Authentication" paragraph under Security
+  Requirements knows only `auth.token` today; SPEC-0006 (configuration),
+  requirement "Keys for the HTTP Server"; SPEC-0002 (policy-evaluation), whose
+  request view carries `request.auth.identity`; SPEC-0004 (decision-tracing),
+  which reserves `switchman.auth.identity`.
 * Implementation (none yet): the bearer check in
   `crates/switchman/src/transport.rs` and the `auth` section of
   `crates/switchman/src/config.rs` are the surfaces this ADR governs.
