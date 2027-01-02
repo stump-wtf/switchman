@@ -1,0 +1,369 @@
+---
+sidebar_position: 2
+title: Configuration
+description: Every switchman configuration key, in TOML and as an environment variable, with its type, default and validation.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import example from '@site/generated/example-config.json';
+
+# Configuration
+
+switchman runs with no configuration at all: it listens on `127.0.0.1:8080`
+and has no backends. Everything else is set in a TOML file, in `SWITCHMAN_*`
+environment variables, or both. Every key is listed below with its type,
+default and the checks it must pass. Source:
+[`crates/switchman/src/config.rs`](https://github.com/stump-wtf/switchman/blob/main/crates/switchman/src/config.rs).
+
+## How a value is resolved
+
+Three layers, each overriding the one before it, key by key
+([ADR-0003](/architecture/adrs/ADR-0003-layered-12-factor-configuration)):
+
+1. **Built-in defaults**, the values in the tables below.
+2. **The TOML file**, when one is named with `--config FILE`, `-c FILE` or
+   the `SWITCHMAN_CONFIG` variable. There is no default path: with none of
+   the three, no file is read. A file that is named and missing is an error.
+3. **Environment variables**: `SWITCHMAN_` followed by the key path in
+   upper case, with `__` (two underscores) between a section and its key.
+   `listen` is `SWITCHMAN_LISTEN`; `limits.in_flight` is
+   `SWITCHMAN_LIMITS__IN_FLIGHT`.
+
+A file that sets `[otel] endpoint` and an environment that sets
+`SWITCHMAN_LISTEN` both apply: the variable overrides only `listen`.
+
+`SWITCHMAN_CONFIG` is the only variable in the prefix that names no setting;
+the environment layer skips it.
+
+To see the result of all three layers without starting the server, run
+`switchman --check-config`: it prints the resolved configuration as TOML,
+secrets masked, and exits (see [Command line](./cli.md)).
+
+### Unknown keys are errors
+
+Every section refuses keys it does not know, in the file and in the
+environment. A typo fails at startup instead of being ignored:
+
+```text
+$ SWITCHMAN_LISTN=0.0.0.0:9000 switchman --check-config
+switchman: invalid configuration
+unknown field: found `listn`, expected `one of `listen`, `auth`, `limits`, `routing`, `breaker`, `session`, `otel`, `log`, `metrics`, `backends`` for key "LISTN" in `SWITCHMAN_` environment variable(s)
+```
+
+This includes any stray variable that happens to start with `SWITCHMAN_`.
+Unset it, or switchman will not start.
+
+### Environment value syntax
+
+An environment value is parsed as a TOML-like value before it is matched to
+the key's type:
+
+| Key type | Write it as | Example |
+|---|---|---|
+| string | as is | `SWITCHMAN_LISTEN=0.0.0.0:8080` |
+| integer | digits | `SWITCHMAN_LIMITS__IN_FLIGHT=64` |
+| boolean | `true` or `false` | `SWITCHMAN_OTEL__ENABLED=false` |
+| list of strings | `[a, b]` or `["a", "b"]` | `SWITCHMAN_SESSION__HEADERS='[x-session-id, x-conversation-id]'` |
+| list of tables | `[{key = value, ...}]` | see [backends](#backends) |
+
+A list set in the environment replaces the whole list from the file; it is
+not merged entry by entry. There is no per-entry variable such as
+`SWITCHMAN_BACKENDS__0__API_KEY`: `backends` is set from the environment
+only as a whole, with `SWITCHMAN_BACKENDS`.
+
+Leading and trailing whitespace is trimmed from an environment value.
+
+## Top level
+
+| TOML key | Environment variable | Type | Default | What it does |
+|---|---|---|---|---|
+| `listen` | `SWITCHMAN_LISTEN` | string, `host:port` | `"127.0.0.1:8080"` | Socket address the one listener binds. HTTP/1.1 and HTTP/2 with prior knowledge share it. |
+
+**Loopback rule.** Without an `auth.token`, switchman serves only a loopback
+address: `127.0.0.0/8`, `::1` or `localhost` (any case), with or without a
+port. Anything else, `0.0.0.0` included, is refused when the server starts:
+
+```text
+switchman: refusing to serve: listen `0.0.0.0:9000` is not a loopback address and no auth.token is set; set auth.token or bind a loopback address
+```
+
+The check belongs to the server, not to validation, so `--check-config`
+still prints such a configuration and exits `0`.
+
+The container image built from the repository's `Dockerfile` sets
+`SWITCHMAN_LISTEN=0.0.0.0:8080`, so it needs `SWITCHMAN_AUTH__TOKEN`.
+
+## `[auth]`
+
+| TOML key | Environment variable | Type | Default | What it does |
+|---|---|---|---|---|
+| `auth.token` | `SWITCHMAN_AUTH__TOKEN` | secret string, optional | unset | Static bearer token. When set, every `POST /v1/chat/completions` must carry `Authorization: Bearer <token>`. When unset, no request is asked for one and only a loopback `listen` is allowed. |
+
+- An empty value (`token = ""`, or `SWITCHMAN_AUTH__TOKEN=` with nothing
+  after it) is read as **unset**, not as an empty token.
+- A value of spaces set in the file is a token of spaces; it is kept.
+- The health, readiness and metrics routes never ask for the token. See
+  [HTTP API](./http-api.md#authentication).
+
+## `[limits]`
+
+| TOML key | Environment variable | Type | Default | What it does |
+|---|---|---|---|---|
+| `limits.request_body_bytes` | `SWITCHMAN_LIMITS__REQUEST_BODY_BYTES` | integer, bytes | `8388608` (8 MiB) | Largest request body accepted. A larger one is answered `413 request_too_large` before the adapter reads it. Must be at least 1. |
+| `limits.in_flight` | `SWITCHMAN_LIMITS__IN_FLIGHT` | integer | `256` | Most proxied requests in flight at once, across all backends. One more is answered `503 overloaded` with `Retry-After: 1`. A streamed response holds its slot until the stream ends or the client disconnects. Must be at least 1. |
+
+## `[routing]`
+
+| TOML key | Environment variable | Type | Default | What it does |
+|---|---|---|---|---|
+| `routing.router` | `SWITCHMAN_ROUTING__ROUTER` | string | `"static-priority"` | How eligible backends are ordered into candidates. See below. |
+| `routing.retries_per_candidate` | `SWITCHMAN_ROUTING__RETRIES_PER_CANDIDATE` | integer | `0` | Extra attempts on the same backend after a failed attempt, before moving to the next candidate. Values above `8` are capped at `8`. |
+| `routing.connect_timeout_seconds` | `SWITCHMAN_ROUTING__CONNECT_TIMEOUT_SECONDS` | integer, seconds | `5` | Time allowed to open a connection to a backend. Must be at least 1. |
+| `routing.attempt_timeout_seconds` | `SWITCHMAN_ROUTING__ATTEMPT_TIMEOUT_SECONDS` | integer, seconds | `600` | Time allowed for one attempt. For a stream it runs **up to commit** (the first content frame); a committed stream has no time limit. For an answer that is not streamed it covers reading the **whole body**, because switchman reads that body completely before passing it on: a slow body that runs out is a failed attempt and fails over, though nothing has reached the client. Must be at least 1. |
+
+Routers:
+
+| Value | Order |
+|---|---|
+| `static-priority` | Eligible backends in the order of their `[[backends]]` tables. |
+| `least-in-flight` | Eligible backends by the number of requests switchman has in flight to each, fewest first; ties keep configuration order. |
+| `least-latency`, `capability-match`, `cost-aware` | Specified, not built. Refused: ``routing.router: `cost-aware` is not implemented``. |
+
+Any other value is refused with ``unknown value `...`; expected `static-priority` or `least-in-flight` ``.
+
+A backend is eligible when it lists the requested model and its circuit
+breaker is not open. The full rules are in the
+[request-routing spec](/architecture/specs/request-routing/spec) and
+[ADR-0005](/architecture/adrs/ADR-0005-pluggable-routing-returns-ordered-candidates).
+
+## `[breaker]`
+
+One circuit breaker per backend, all with these settings.
+
+| TOML key | Environment variable | Type | Default | What it does |
+|---|---|---|---|---|
+| `breaker.failures` | `SWITCHMAN_BREAKER__FAILURES` | integer | `3` | Failed attempts in a row that open a backend's breaker. Must be at least 1. |
+| `breaker.open_seconds` | `SWITCHMAN_BREAKER__OPEN_SECONDS` | integer, seconds | `30` | How long an open breaker stays open before one trial attempt is let through. Must be at least 1. |
+
+An attempt fails when the backend cannot be reached, breaks or times out
+before commit, answers with a status that fails over (anything but `2xx`,
+`400`, `413`, `422`), or sends an error frame before any content. While a
+backend's breaker is open it is not a candidate; when every backend for a
+model is open, clients get `503 no_eligible_backend`.
+
+## `[session]`
+
+Session soft pins ([ADR-0009](/architecture/adrs/ADR-0009-keep-a-session-on-its-backend-with-a-soft-pin)).
+A request that names a session in one of these headers is routed first to
+the backend that last served that session for the same model, so the
+backend's prompt cache stays warm.
+
+| TOML key | Environment variable | Type | Default | What it does |
+|---|---|---|---|---|
+| `session.headers` | `SWITCHMAN_SESSION__HEADERS` | list of strings | `["x-session-id"]` | Request headers that can name a session, tried in order. The first one present with a value of 1 to 256 bytes names the session; an empty or longer value is skipped. Names match the request's headers in any case. Must name at least one header. |
+| `session.ttl_seconds` | `SWITCHMAN_SESSION__TTL_SECONDS` | integer, seconds | `3600` | A pin expires this long after it was last used. Must be at least 1. |
+| `session.max_entries` | `SWITCHMAN_SESSION__MAX_ENTRIES` | integer | `10000` | Most pins held. Past it, the least recently used pin is dropped. Must be at least 1. |
+| `session.spill_in_flight` | `SWITCHMAN_SESSION__SPILL_IN_FLIGHT` | integer | `4` | When the pinned backend has at least this many more requests in flight than the least busy candidate, the pin **spills**: the pinned backend moves to the end of the candidate list instead of the front. At `0` every pin spills. |
+
+A pin is keyed by the pair (model, session header value), is written when
+an attempt commits, and never adds or removes a candidate: it only reorders
+the router's list. Pins live in memory and are lost on restart.
+
+## `[otel]`
+
+OpenTelemetry trace export, OTLP in JSON over HTTP
+([ADR-0007](/architecture/adrs/ADR-0007-trace-every-decision-with-opentelemetry)).
+
+| TOML key | Environment variable | Type | Default | What it does |
+|---|---|---|---|---|
+| `otel.enabled` | `SWITCHMAN_OTEL__ENABLED` | boolean | `true` | Create and export spans. `false` builds no exporter and sends nothing. |
+| `otel.endpoint` | `SWITCHMAN_OTEL__ENDPOINT` | string, URL | `"http://127.0.0.1:4318"` | Collector base URL. Spans are posted to `{endpoint}/v1/traces`. |
+| `otel.span_filter` | `SWITCHMAN_OTEL__SPAN_FILTER` | string | `"switchman=info"` | Which spans are exported, in `RUST_LOG` directive syntax, such as `switchman=debug` or `trace`. Independent of `log.level` and `RUST_LOG`. Must parse and must not be empty. |
+
+- A collector that is down does not stop switchman from starting or
+  serving: failed batches are dropped, with at most one warning every 30
+  seconds. Only an endpoint the exporter cannot be built from is reported
+  at startup, as `switchman: ...; serving without traces` on stderr.
+- A credential in the endpoint URL (`user:password@`) is kept out of every
+  log line.
+- While export is enabled, every attempt sent to a backend carries a W3C
+  `traceparent` header naming the attempt's span. With `enabled = false`
+  there is no span and no header is added.
+- A `traceparent` sent by the client is not continued: each request starts
+  a new trace.
+- Exported spans carry `service.name = "switchman"`.
+
+## `[log]`
+
+| TOML key | Environment variable | Type | Default | What it does |
+|---|---|---|---|---|
+| `log.level` | `SWITCHMAN_LOG__LEVEL` | string | `"info"` | Most verbose level logged: `error`, `warn`, `info`, `debug` or `trace`, in any case. Anything else is refused. |
+
+Logs are JSON, one object per line, on stdout. When `RUST_LOG` is set and
+parses, it replaces `log.level` for the logs (not for exported spans). See
+[Command line](./cli.md#rust_log).
+
+## `[metrics]`
+
+| TOML key | Environment variable | Type | Default | What it does |
+|---|---|---|---|---|
+| `metrics.enabled` | `SWITCHMAN_METRICS__ENABLED` | boolean | `true` | Serve Prometheus metrics on the main listener. `false` leaves the path unrouted (`404`). |
+| `metrics.path` | `SWITCHMAN_METRICS__PATH` | string | `"/metrics"` | Path the metrics are served at, without authentication. Must start with `/`, may hold only letters, digits, `/`, `-`, `_` and `.`, and must not be `/healthz` or `/readyz`. `/v1/chat/completions` is not refused: `GET` there then serves the metrics and `POST` still reaches the chat route, so give the metrics a path of their own. |
+
+The metric names are listed in [HTTP API](./http-api.md#get-metrics).
+
+## `[[backends]]`
+
+The model servers switchman routes to. Each `[[backends]]` table is one
+backend, and the order of the tables is the static priority order. The
+default is no backends; with none, every chat request is answered
+`404 model_not_found`.
+
+| TOML key | Type | Required | What it does |
+|---|---|---|---|
+| `name` | string | yes | Unique among the backends. Appears in logs, metrics labels, spans and error messages. |
+| `url` | string, URL | yes | Base URL of the backend's OpenAI-compatible API. Must be `http://` or `https://` with a host, an optional numeric port and an optional path; no userinfo, no whitespace. |
+| `api_key` | secret string | no | Sent to this backend as `Authorization: Bearer <api_key>`, in place of the client's `Authorization`, which is never forwarded. Must be a valid HTTP header value. |
+| `models` | list of model tables | yes, at least one | The models this backend serves. |
+
+Each entry of `models`:
+
+| TOML key | Type | Required | What it does |
+|---|---|---|---|
+| `name` | string | yes | The model as clients name it in `"model"`. A backend is a candidate only for the models it lists. |
+| `upstream` | string | no, defaults to `name` | The name the backend knows the model by. When it differs from `name`, switchman rewrites the `"model"` field of the request body; every other byte of the body is forwarded as sent. |
+| `context_length` | integer, tokens | no | The model's context window. Accepted and printed by `--check-config`; routing does not consult it in this build. |
+
+Unknown keys inside a backend or a model table are errors, like everywhere
+else.
+
+**Where a request goes.** switchman appends the route's path to `url`. When
+`url` already ends in `/v1`, the `/v1` of the route is not repeated:
+
+| `url` | Chat request is sent to |
+|---|---|
+| `http://127.0.0.1:8001/v1` | `http://127.0.0.1:8001/v1/chat/completions` |
+| `http://127.0.0.1:8001` | `http://127.0.0.1:8001/v1/chat/completions` |
+
+**Backends from the environment.** `SWITCHMAN_BACKENDS` takes the whole list
+as an array of inline tables, and replaces any backends from the file:
+
+```sh
+export SWITCHMAN_BACKENDS='[{name = "gpu-0", url = "http://127.0.0.1:8001/v1", models = [{name = "qwen4-35b-a3b"}]}]'
+```
+
+A file is easier to read; keep the keys in the environment instead (see
+[Secrets](#secrets)).
+
+## Validation
+
+After the layers are merged, switchman refuses a value that parses but
+cannot be used. Every message names its key or backend, goes to stderr
+after `switchman: invalid configuration`, and the process exits `1`.
+
+| Key | Refused when | Message |
+|---|---|---|
+| any | the key is unknown, or the value has the wrong type | `unknown field: ...` / `invalid type: ...` |
+| `log.level` | not a level | `log.level: not error, warn, info, debug or trace: <value>` |
+| `otel.span_filter` | empty, or not a filter directive | `otel.span_filter: not a filter directive such as switchman=info: <value>` |
+| `metrics.path` | no leading `/` | `metrics.path: must start with '/': <value>` |
+| `metrics.path` | other characters | `metrics.path: only letters, digits, '/', '-', '_' and '.' are allowed: <value>` |
+| `metrics.path` | `/healthz` or `/readyz` | `metrics.path: already serves a health endpoint: <value>` |
+| `limits.request_body_bytes`, `limits.in_flight`, `routing.connect_timeout_seconds`, `routing.attempt_timeout_seconds`, `breaker.failures`, `breaker.open_seconds`, `session.ttl_seconds`, `session.max_entries` | `0` | `<key>: must be at least 1` |
+| `routing.router` | a specified router not yet built | ``routing.router: `<value>` is not implemented`` |
+| `routing.router` | anything else unknown | ``routing.router: unknown value `<value>`; expected `static-priority` or `least-in-flight` `` |
+| `session.headers` | empty list | `session.headers: must name at least one header` |
+| `backends[].name` | empty | `backends: name is required` |
+| `backends[].name` | repeated | `backends[<name>]: the name is duplicated` |
+| `backends[].url` | not an `http`/`https` URL | `backends[<name>]: url is not a valid http or https URL: <url>` |
+| `backends[].models` | empty or missing | `backends[<name>]: a chat backend needs at least one model` |
+| `backends[].api_key` | not a valid header value | `backends[<name>]: api_key is not a valid header value` |
+
+`routing.retries_per_candidate` and `session.spill_in_flight` accept `0`.
+
+The loopback rule for `listen` is checked later, when the server starts; see
+[Top level](#top-level).
+
+## Secrets
+
+Two keys are secrets: `auth.token` and each backend's `api_key`.
+
+- They are never printed. `--check-config`, debug output and error messages
+  show `<set>` in their place: `token = "<set>"`, `api_key = "<set>"`.
+- A secret is always kept as a string. An unquoted number in the file, or a
+  variable of digits, is read as its text. A value with a decimal point is
+  read as a float first and then written back in its shortest form, so
+  `SWITCHMAN_AUTH__TOKEN=1.50` becomes the token `1.5`. Use tokens that do
+  not look like numbers.
+- Prefer the environment for the token: `SWITCHMAN_AUTH__TOKEN`. Backend keys
+  can only come from the environment with the whole `SWITCHMAN_BACKENDS`
+  list; otherwise keep the file readable by the switchman user alone.
+
+Generate a token with, for example:
+
+```sh
+openssl rand -hex 32
+```
+
+## Complete example
+
+This is [`docs/switchman.example.toml`](https://github.com/stump-wtf/switchman/blob/main/docs/switchman.example.toml).
+A unit test loads it on every build, so it always parses. Copy it and delete
+what you do not need: every key has a default.
+
+<CodeBlock language="toml" title="switchman.example.toml">{example.content}</CodeBlock>
+
+Check it, then run it:
+
+```sh
+switchman --config switchman.example.toml --check-config
+switchman --config switchman.example.toml
+```
+
+## The resolved defaults
+
+`switchman --check-config` with no file and no `SWITCHMAN_*` variables
+prints exactly the built-in defaults:
+
+```toml
+listen = "127.0.0.1:8080"
+backends = []
+
+[auth]
+
+[limits]
+request_body_bytes = 8388608
+in_flight = 256
+
+[routing]
+router = "static-priority"
+retries_per_candidate = 0
+connect_timeout_seconds = 5
+attempt_timeout_seconds = 600
+
+[breaker]
+failures = 3
+open_seconds = 30
+
+[session]
+headers = ["x-session-id"]
+ttl_seconds = 3600
+max_entries = 10000
+spill_in_flight = 4
+
+[otel]
+enabled = true
+endpoint = "http://127.0.0.1:4318"
+span_filter = "switchman=info"
+
+[log]
+level = "info"
+
+[metrics]
+enabled = true
+path = "/metrics"
+```
+
+The design record for this page is the
+[configuration spec](/architecture/specs/configuration/spec) and its
+[design notes](/architecture/specs/configuration/design).
