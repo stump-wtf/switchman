@@ -6,11 +6,12 @@
     "docusaurus": "docusaurus",
     "sync": "node scripts/sync-architecture.mjs",
     "start": "npm run sync && docusaurus start",
-    "build": "npm run sync && docusaurus build",
+    "build": "npm run lint:admonitions && npm run sync && docusaurus build",
     "swizzle": "docusaurus swizzle",
     "clear": "docusaurus clear",
     "serve": "docusaurus serve",
-    "typecheck": "tsc"
+    "typecheck": "tsc",
+    "lint:admonitions": "node scripts/check-admonitions.js"
   },
   "dependencies": {
     "@docusaurus/core": "3.10.2",
