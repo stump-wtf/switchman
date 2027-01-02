@@ -25,7 +25,7 @@ and every level goes there, so a log shipper (Loki, Vector, Fluent Bit,
 into the top-level object, so `jq .status` reaches them directly.
 
 ```json
-{"timestamp":"2026-12-25T18:00:00.123456Z","level":"INFO","message":"request","method":"GET","path":"/metrics","status":"200","duration_ms":0.31,"target":"switchman::server","line_number":65}
+{"timestamp":"2026-12-25T18:00:00.123456Z","level":"INFO","message":"request","method":"GET","path":"/metrics","status":"200","duration_ms":0.31,"target":"switchman::server","line_number":82}
 ```
 
 | Field | On | Meaning |

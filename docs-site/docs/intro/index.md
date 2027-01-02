@@ -80,7 +80,6 @@ nothing runs yet. Do not plan a deployment around them.
 | Health probes of backends | None. Every configured backend counts as available; the circuit breaker is the only thing that takes one out. |
 | `GET /v1/models` | Not served. `/v1/chat/completions` is the only proxied route. |
 | Classification and policy spans | The [decision-tracing spec](/architecture/specs/decision-tracing/spec) names them; only `request`, `routing` and `attempt` spans exist today. |
-| `[[backends]]` from the environment | Backends can only be set in the TOML file. |
 
 ## How it fits with Lattice
 
