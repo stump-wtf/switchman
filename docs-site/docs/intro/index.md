@@ -18,7 +18,7 @@ It is one static binary and one small TOML file: no database, no admin console,
 no plugins to install. What LLDAP is to LDAP, switchman aims to be to LLM
 gateways.
 
-:::warning Pre-alpha
+:::warning[Pre-alpha]
 switchman is pre-alpha. The configuration format, metrics and span attributes
 can still change between commits, and there are no releases yet. Build it from
 [the source on GitHub](https://github.com/stump-wtf/switchman).
