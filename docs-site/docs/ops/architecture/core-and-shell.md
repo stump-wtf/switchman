@@ -100,8 +100,11 @@ the outside world goes in `switchman`.
 The core's functions are pure, so atomicity is the shell's job.
 `state.rs` takes one `std::sync::Mutex` and, without an `.await` inside it,
 takes the snapshot, computes eligibility, runs the router, applies the
-session pin and reserves the first candidate. Two requests that arrive
-together cannot both pick the same idle backend.
+session pin and reserves the first candidate. The reservation is taken in
+that critical section, so the next request's snapshot already counts it:
+under `least-in-flight` it prefers another eligible backend over the one
+just taken. `static-priority` orders by configuration alone, so it does
+stack requests on the first eligible backend.
 
 A reservation is a guard: its `Drop` lowers the backend's in-flight count
 and, unless the attempt reported a result, tells the breaker the attempt was

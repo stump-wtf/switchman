@@ -28,8 +28,10 @@ and [`adapters/sse.rs`](https://github.com/stump-wtf/switchman/blob/main/crates/
 - **Protocols.** HTTP/1.1 and HTTP/2 with prior knowledge (h2c) on the same
   port, with the same behaviour. There is no TLS listener; put a reverse
   proxy in front of switchman to terminate TLS.
-- **Header timeout.** A client has 10 seconds to send its request headers.
-  The same bound closes an idle HTTP/1.1 keep-alive connection.
+- **Header timeout (HTTP/1.1).** A client has 10 seconds to send its request
+  headers. The same bound closes an idle HTTP/1.1 keep-alive connection. An
+  h2c connection has no header timeout: it stays open until the client
+  closes it or switchman drains it at shutdown.
 - **Security headers.** Every response, errors and streams included,
   carries:
 

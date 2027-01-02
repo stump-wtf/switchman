@@ -87,7 +87,9 @@ flowchart TD
 
 Eligibility runs first, then the router, then the pin. All of it, plus the
 reservation of the first candidate, happens inside one critical section, so
-two requests that arrive together cannot both pick the same idle backend.
+a request that arrives next already counts the first one's reservation in
+its snapshot: under `least-in-flight` it prefers another eligible backend
+over the one just taken.
 
 A backend is left out when:
 

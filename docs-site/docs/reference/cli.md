@@ -135,9 +135,10 @@ finish. It then flushes pending spans for at most **3 seconds** and exits
 [Health checks](../ops/health-checks.md#graceful-shutdown)). A connection
 still open at the 8-second deadline is logged as a warning and closed.
 
-One fixed timeout applies to every connection: a client has **10 seconds**
-to send its request headers, which also bounds an idle HTTP/1.1 keep-alive
-connection.
+One fixed timeout applies to every HTTP/1.1 connection: a client has
+**10 seconds** to send its request headers, which also bounds an idle
+HTTP/1.1 keep-alive connection. An h2c connection has no header timeout: it
+stays open until the client closes it or switchman drains it at shutdown.
 
 Shutdown is covered by
 [`crates/switchman/tests/shutdown.rs`](https://github.com/stump-wtf/switchman/blob/main/crates/switchman/tests/shutdown.rs).
