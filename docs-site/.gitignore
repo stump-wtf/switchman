@@ -1,0 +1,15 @@
+# Dependencies
+node_modules/
+
+# Production build output
+build/
+
+# Docusaurus cache
+.docusaurus/
+
+# Written by scripts/sync-architecture.mjs on every build
+generated/
+
+# Misc
+.DS_Store
+npm-debug.log*

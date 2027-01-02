@@ -1,0 +1,61 @@
+# Build the Docusaurus site in docs-site/ and publish it to GitHub Pages.
+#
+# Runs on the GitHub mirror only; Gitea Actions reads .gitea/workflows/ and
+# publishes the same site to Gitea Pages from its pages job. Deploys on every
+# push to main that touches the site or the ADRs, specs and example config it
+# renders. The Pages site is configured with build_type=workflow, so this
+# workflow is its only publisher.
+#
+# @joestump-agent 01/01/2027 - Added with the docs site.
+name: docs
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs-site/**"
+      - "docs/**"
+      - ".github/workflows/deploy-docs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# One deploy at a time; let an in-flight deploy finish rather than cancel it.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: docs-site
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: docs-site/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+        env:
+          DOCS_URL: https://stump-wtf.github.io
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs-site/build
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

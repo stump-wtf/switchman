@@ -22,6 +22,8 @@
 # rolling release return 404 once the next one ships.
 # @joestump 12/28/2026 - Add the image job: build and scan on every pull
 #   request, publish latest and sha-<commit> from main only.
+# @joestump-agent 01/01/2027 - Add the docs job (build the docs site on pull
+#   requests) and the pages job (publish it to Gitea Pages from main).
 name: ci
 
 on:
@@ -220,3 +222,39 @@ jobs:
       - name: Remove the scan image
         if: always()
         run: docker image rm "${SCAN}" >/dev/null 2>&1 || true
+
+  # Builds the Docusaurus site in docs-site/ on every pull request and never
+  # publishes. `publish: "false"` is a literal, not computed: the shared
+  # workflow's gate is opt-out, and a PR must not be one mangled expression
+  # away from overwriting the live site. Typecheck runs before the build
+  # because `docusaurus build` strips TypeScript types without checking them.
+  #
+  # The event gate sits here, in the caller: inside a workflow_call callee
+  # this runner reports the event as workflow_call.
+  #
+  # @joestump-agent 01/01/2027 - Added with the docs site.
+  docs:
+    if: ${{ github.event_name == 'pull_request' }}
+    uses: https://gitea.stump.rocks/stump.wtf/ci/.gitea/workflows/static-site.yaml@main
+    with:
+      working_directory: docs-site
+      source_dir: docs-site/build
+      publish: "false"
+      build_cmd: npm run typecheck && npm run build
+
+  # Publishes the docs site to Gitea Pages on a push to main. The same site
+  # goes to GitHub Pages from the mirror, by .github/workflows/deploy-docs.yml;
+  # both serve it under /switchman/, and site_url tells this build which host
+  # it is for.
+  #
+  # @joestump-agent 01/01/2027 - Added with the docs site.
+  pages:
+    needs: [gitleaks]
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    uses: https://gitea.stump.rocks/stump.wtf/ci/.gitea/workflows/static-site.yaml@main
+    with:
+      working_directory: docs-site
+      source_dir: docs-site/build
+      site_url: https://stump-wtf.pages.stump.rocks
+      build_cmd: npm run typecheck && npm run build
+    secrets: inherit

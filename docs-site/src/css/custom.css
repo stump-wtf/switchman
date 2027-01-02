@@ -1,0 +1,27 @@
+/*
+ * Site-wide theme overrides for the switchman docs.
+ *
+ * @joestump-agent 01/01/2027 - Added with the docs site.
+ */
+:root {
+  --ifm-color-primary: #2f6f8f;
+  --ifm-color-primary-dark: #2a6481;
+  --ifm-color-primary-darker: #285e7a;
+  --ifm-color-primary-darkest: #214e64;
+  --ifm-color-primary-light: #347a9d;
+  --ifm-color-primary-lighter: #3780a4;
+  --ifm-color-primary-lightest: #4390b6;
+  --ifm-code-font-size: 95%;
+  --docusaurus-highlighted-code-line-bg: rgba(0, 0, 0, 0.1);
+}
+
+[data-theme='dark'] {
+  --ifm-color-primary: #6fb3d2;
+  --ifm-color-primary-dark: #55a6cb;
+  --ifm-color-primary-darker: #48a0c7;
+  --ifm-color-primary-darkest: #3288b0;
+  --ifm-color-primary-light: #89c0d9;
+  --ifm-color-primary-lighter: #96c6dd;
+  --ifm-color-primary-lightest: #bcdbea;
+  --docusaurus-highlighted-code-line-bg: rgba(0, 0, 0, 0.3);
+}
